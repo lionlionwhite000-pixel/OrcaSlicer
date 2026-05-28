@@ -1278,11 +1278,11 @@ void GCodeProcessor::run_post_process()
 
         // A1 describes the incoming filament loaded by the following T command.
         // Bambu filament-change G-code may emit service T commands before the real toolchange; keep this pending until
-        // a real T consumes it.
+        // a real T consumes it. Use P here: T is the flush/load temperature, while P is the print target temperature.
         pending_toolchange_preheat_temp = -1;
-        float load_temp = 0.f;
-        if (gline.has_value('T', load_temp) && load_temp > 0.f)
-            pending_toolchange_preheat_temp = static_cast<int>(std::round(load_temp));
+        float print_temp = 0.f;
+        if (gline.has_value('P', print_temp) && print_temp > 0.f)
+            pending_toolchange_preheat_temp = static_cast<int>(std::round(print_temp));
     };
 
     auto process_line_T = [this, &export_line, &current_layer_id](const std::string& gcode_line,
