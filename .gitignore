@@ -46,6 +46,8 @@ test.js
 internal_docs/
 *.flatpak
 /flatpak-repo/
+config.desc
+src/slic3r/GUI/generated/
 # Python bytecode
 __pycache__/
 *.pyc

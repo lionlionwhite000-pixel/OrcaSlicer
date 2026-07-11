@@ -57,6 +57,25 @@ jobs:
           useLocalCache: true         # <--= Use the local cache (default is 'false').
           useCloudCache: true
 
+      - name: Install codegen tools and generate config sources
+        run: |
+          pip install grpcio-tools
+          python tools/run_codegen.py
+        if: runner.os == 'Windows'
+        shell: pwsh
+
+      - name: Install codegen tools and generate config sources
+        run: |
+          if [ "$(uname)" = "Linux" ]; then
+            pip3 install grpcio-tools pyyaml
+            python3 tools/run_codegen.py
+          else
+            python3 -m venv /tmp/codegen_venv
+            /tmp/codegen_venv/bin/pip install grpcio-tools pyyaml -q
+            /tmp/codegen_venv/bin/python tools/run_codegen.py
+          fi
+        if: runner.os != 'Windows'
+        shell: bash
       - name: Install CMake 3.31.x (Windows ARM64)
         # windows-11-arm ships CMake 4.x, which removed pre-3.5 policy
         # compatibility AND has incomplete ASM_ARMASM linker modules
