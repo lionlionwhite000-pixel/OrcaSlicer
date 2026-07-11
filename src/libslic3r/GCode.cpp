@@ -3232,10 +3232,12 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
     this->m_objSupportsWithBrim.clear();
     m_brim_done = false;
 
-    // BBS: set that indicates objs with brim
+    // BBS: map that tracks remaining brim layers per object
     for (auto iter = print.m_brimMap.begin(); iter != print.m_brimMap.end(); ++iter) {
-        if (!iter->second.empty())
-            this->m_objsWithBrim.insert(iter->first);
+        if (!iter->second.empty()) {
+            const PrintObject* obj = print.get_object(iter->first);
+            this->m_objsWithBrim[iter->first] = obj ? obj->config().brim_layers.value : 1;
+        }
     }
     for (auto iter = print.m_supportBrimMap.begin(); iter != print.m_supportBrimMap.end(); ++iter) {
         if (!iter->second.empty())
@@ -4518,15 +4520,13 @@ std::string GCode::generate_object_skirt_group(const Print &print,
 
 std::string GCode::generate_object_brim(const Print &print, const PrintObject &object, bool first_layer)
 {
-    if (!first_layer)
-        return {};
-
     auto emit_brim = [this](const ExtrusionEntityCollection& brim, const std::vector<ObjectID>& object_ids) {
         std::string gcode;
-        const bool already_emitted = std::none_of(object_ids.begin(), object_ids.end(), [this](ObjectID object_id) {
-            return m_objsWithBrim.find(object_id) != m_objsWithBrim.end();
+        const bool should_emit = std::any_of(object_ids.begin(), object_ids.end(), [this](ObjectID object_id) {
+            auto it = m_objsWithBrim.find(object_id);
+            return it != m_objsWithBrim.end() && it->second > 0;
         });
-        if (already_emitted || brim.empty())
+        if (!should_emit || brim.empty())
             return gcode;
 
         this->set_origin(0., 0.);
@@ -4536,8 +4536,14 @@ std::string GCode::generate_object_brim(const Print &print, const PrintObject &o
                 gcode += this->extrude_entity(*ee, "brim", NOZZLE_CONFIG(support_speed));
         m_avoid_crossing_perimeters.use_external_mp(false);
         m_avoid_crossing_perimeters.disable_once();
-        for (ObjectID object_id : object_ids)
-            m_objsWithBrim.erase(object_id);
+        for (ObjectID object_id : object_ids) {
+            auto it = m_objsWithBrim.find(object_id);
+            if (it != m_objsWithBrim.end()) {
+                it->second--;
+                if (it->second == 0)
+                    m_objsWithBrim.erase(it);
+            }
+        }
         return gcode;
     };
 
