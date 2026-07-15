@@ -1,7 +1,15 @@
 #include <cassert>
+#include <chrono>
 #include <ctime>
+#include <sstream>
 
 #include "PresetBundle.hpp"
+
+#include <boost/crc.hpp>
+#include <cereal/archives/binary.hpp>
+#include <cereal/types/map.hpp>
+#include <cereal/types/string.hpp>
+#include <cereal/types/vector.hpp>
 #include "PrintConfig.hpp"
 #include "libslic3r.h"
 #include "I18N.hpp"
@@ -564,6 +572,8 @@ PresetsConfigSubstitutions PresetBundle::load_presets(AppConfig &config, Forward
 
     //BBS: add config related logs
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(" enter, substitution_rule %1%, preferred printer_model_id %2%")%substitution_rule%preferred_selection.printer_model_id;
+    const auto startup_t0 = std::chrono::steady_clock::now();
+
     //BBS: change system config to json
     std::tie(substitutions, errors_cummulative) = this->load_system_presets_from_json(substitution_rule);
 
@@ -588,6 +598,12 @@ PresetsConfigSubstitutions PresetBundle::load_presets(AppConfig &config, Forward
     this->load_selections(config, preferred_selection);
 
     set_calibrate_printer("");
+
+    {
+        const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - startup_t0).count();
+        BOOST_LOG_TRIVIAL(info) << "PresetBundle: all presets loaded in " << total_ms << " ms";
+    }
 
     //BBS: add config related logs
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(" finished, returned substitutions %1%")%substitutions.size();
@@ -1001,6 +1017,8 @@ PresetsConfigSubstitutions PresetBundle::load_user_presets(std::string user, For
     bundles.m_bundles.clear();
     bundles.WriteUnlock();
 
+    const auto user_load_t0 = std::chrono::steady_clock::now();
+
     // Load bundle metadata from _local directory first
     fs::path local_dir(folder / PRESET_LOCAL_DIR);
     if (fs::exists(local_dir)) {
@@ -1019,7 +1037,6 @@ PresetsConfigSubstitutions PresetBundle::load_user_presets(std::string user, For
             metadata.filament_presets.clear();
             metadata.printer_presets.clear();
 
-            // Add the profiles
             this->prints.load_presets(bundle_dir, PRESET_PRINT_NAME, substitutions, substitution_rule, [&](Preset& preset) {
                 metadata.print_presets.push_back(preset.name);
             }, PresetOrigin(PresetOrigin::Kind::LocalBundle, metadata.id));
@@ -1056,7 +1073,6 @@ PresetsConfigSubstitutions PresetBundle::load_user_presets(std::string user, For
             metadata.printer_presets.clear();
             metadata.is_subscribed = true;
 
-            // Load presets from bundle (same logic as __local__)
             this->prints.load_presets(bundle_dir, PRESET_PRINT_NAME, substitutions, substitution_rule, [&](Preset& preset) {
                 metadata.print_presets.push_back(preset.name);
             }, PresetOrigin(PresetOrigin::Kind::SubscribedBundle, metadata.id));
@@ -1077,34 +1093,41 @@ PresetsConfigSubstitutions PresetBundle::load_user_presets(std::string user, For
         }
     }
 
-
     // BBS do not load sla_print
-    // BBS: change directoties by design
-    try {
-        std::string print_selected_preset_name = prints.get_selected_preset().name;
-        this->prints.load_presets(dir_user_presets, PRESET_PRINT_NAME, substitutions, substitution_rule);
-        prints.select_preset_by_name(print_selected_preset_name, false);
-    } catch (const std::runtime_error &err) {
-        errors_cummulative += err.what();
+    // BBS: change directories by design
+
+    {
+        const auto json_t0 = std::chrono::steady_clock::now();
+        try {
+            std::string sel = prints.get_selected_preset().name;
+            this->prints.load_presets(dir_user_presets, PRESET_PRINT_NAME, substitutions, substitution_rule);
+            prints.select_preset_by_name(sel, false);
+        } catch (const std::runtime_error& err) { errors_cummulative += err.what(); }
+        try {
+            std::string sel = filaments.get_selected_preset().name;
+            this->filaments.load_presets(dir_user_presets, PRESET_FILAMENT_NAME, substitutions, substitution_rule);
+            filaments.select_preset_by_name(sel, false);
+        } catch (const std::runtime_error& err) { errors_cummulative += err.what(); }
+        try {
+            std::string sel = printers.get_selected_preset().name;
+            this->printers.load_presets(dir_user_presets, PRESET_PRINTER_NAME, substitutions, substitution_rule);
+            printers.select_preset_by_name(sel, false);
+        } catch (const std::runtime_error& err) { errors_cummulative += err.what(); }
+        if (!errors_cummulative.empty()) throw Slic3r::RuntimeError(errors_cummulative);
+
+        const auto json_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - json_t0).count();
+        BOOST_LOG_TRIVIAL(info) << "PresetBundle: user presets loaded from JSON in " << json_ms << " ms";
     }
-    try {
-        std::string filament_selected_preset_name = filaments.get_selected_preset().name;
-        this->filaments.load_presets(dir_user_presets, PRESET_FILAMENT_NAME, substitutions, substitution_rule);
-        filaments.select_preset_by_name(filament_selected_preset_name, false);
-    } catch (const std::runtime_error &err) {
-        errors_cummulative += err.what();
+
+    {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - user_load_t0).count();
+        BOOST_LOG_TRIVIAL(info) << "PresetBundle: user + bundle presets loaded in " << ms << " ms";
     }
-    try {
-        std::string printer_selected_preset_name = printers.get_selected_preset().name;
-        this->printers.load_presets(dir_user_presets, PRESET_PRINTER_NAME, substitutions, substitution_rule);
-        printers.select_preset_by_name(printer_selected_preset_name, false);
-    } catch (const std::runtime_error &err) {
-        errors_cummulative += err.what();
-    }
-    if (!errors_cummulative.empty()) throw Slic3r::RuntimeError(errors_cummulative);
+
     this->update_multi_material_filament_presets();
     this->update_compatible(PresetSelectCompatibleType::Never);
-
     set_calibrate_printer("");
 
     return PresetsConfigSubstitutions();
@@ -2243,9 +2266,26 @@ std::pair<PresetsConfigSubstitutions, std::string> PresetBundle::load_system_pre
     if (validation_mode)
         dir = (boost::filesystem::path(data_dir())).make_preferred();
 
+    // Single-bundle cache: try user cache, then bundled cache, then JSON parse.
+    bool loaded_from_cache = false;
+    if (!validation_mode) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::string expected_key = compute_system_presets_cache_key(dir.string());
+        if (try_load_system_presets_from_cache(expected_key)) {
+            update_system_maps();
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            BOOST_LOG_TRIVIAL(info) << "PresetBundle: system presets loaded from single-bundle cache in " << ms << " ms";
+            return {PresetsConfigSubstitutions{}, ""};
+        }
+        loaded_from_cache = false; // cache miss — fall through to JSON parse
+    }
+
+    const auto json_load_t0 = std::chrono::steady_clock::now();
     PresetsConfigSubstitutions  substitutions;
     std::string                 errors_cummulative;
-    bool                        first = true;
+    std::set<std::string>       errored_vendors; // vendors whose JSON parse failed — skip their cache save
+    bool first = true;
     std::vector<std::string> vendor_names;
     // store all vendor names in vendor_names
     for (auto& dir_entry : boost::filesystem::directory_iterator(dir)) {
@@ -2283,6 +2323,7 @@ std::pair<PresetsConfigSubstitutions, std::string> PresetBundle::load_system_pre
                 throw err;
             errors_cummulative += err.what();
             errors_cummulative += "\n";
+            errored_vendors.insert(orca_lib_vendor);
         }
     }
 
@@ -2319,6 +2360,7 @@ std::pair<PresetsConfigSubstitutions, std::string> PresetBundle::load_system_pre
                 throw std::runtime_error(parallel_errors[i]);
             errors_cummulative += parallel_errors[i];
             errors_cummulative += "\n";
+            errored_vendors.insert(other_vendors[i]);
             continue;
         }
         if (!parallel_bundles[i])
@@ -2346,6 +2388,28 @@ std::pair<PresetsConfigSubstitutions, std::string> PresetBundle::load_system_pre
 	}
 
 	this->update_system_maps();
+
+    {
+        const auto json_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - json_load_t0).count();
+        BOOST_LOG_TRIVIAL(info) << "PresetBundle: system presets loaded from JSON in " << json_ms << " ms";
+    }
+
+    // Save single-bundle cache after successful JSON parse.
+    if (!validation_mode && errored_vendors.empty()) {
+        const auto save_t0 = std::chrono::steady_clock::now();
+        const auto stats = save_system_presets_cache(dir.string(), user_system_presets_cache_path());
+        const auto save_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - save_t0).count();
+        if (stats.ok)
+            BOOST_LOG_TRIVIAL(info) << "PresetBundle: single-bundle cache saved in " << save_ms << " ms"
+                                    << " (print=" << stats.print_presets
+                                    << " filament=" << stats.filament_presets
+                                    << " printer=" << stats.printer_presets << ")";
+        else
+            BOOST_LOG_TRIVIAL(warning) << "PresetBundle: single-bundle cache save failed";
+    }
+
     //BBS: add config related logs
     BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(" finished, errors_cummulative %1%")%errors_cummulative;
     return std::make_pair(std::move(substitutions), errors_cummulative);
@@ -5953,4 +6017,305 @@ bool BundleMetadata::save_to_json(const std::string& path) const
         return false;
     }
 }
+// ---- System presets single-bundle cache implementation ------------------
+
+namespace {
+
+#pragma pack(push, 1)
+struct CacheFileHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t data_size;
+    uint32_t crc32;
+};
+#pragma pack(pop)
+static_assert(sizeof(CacheFileHeader) == 20, "CacheFileHeader must be 20 bytes");
+
+// Presets for one vendor, grouped so vendor pointers can be re-wired on load.
+struct VendorPresetGroup {
+    std::vector<Preset> prints, filaments, printers, sla_prints, sla_materials;
+    template<class Archive>
+    void serialize(Archive& ar) { ar(prints, filaments, printers, sla_prints, sla_materials); }
+};
+
+struct SystemPresetsCache {
+    static constexpr uint32_t CACHE_MAGIC   = 0x4F52435A; // "ORCZ"
+    static constexpr uint32_t CACHE_VERSION = 1;
+
+    uint32_t    cache_version        = CACHE_VERSION;
+    uint32_t    config_options_count = 0;
+    std::string bundle_key;
+
+    VendorMap                                 vendors;
+    std::map<std::string, VendorPresetGroup>  preset_groups;
+    std::map<std::string, DynamicPrintConfig> config_maps;
+    std::map<std::string, std::string>        filament_id_maps;
+
+    template<class Archive>
+    void serialize(Archive& ar)
+    {
+        ar(cache_version, config_options_count, bundle_key,
+           vendors, preset_groups, config_maps, filament_id_maps);
+    }
+
+    bool is_valid(const std::string& expected_key) const
+    {
+        return cache_version        == CACHE_VERSION
+            && config_options_count == static_cast<uint32_t>(print_config_def.options.size())
+            && bundle_key           == expected_key;
+    }
+};
+
+} // anonymous namespace
+
+// static
+std::string PresetBundle::bundled_system_presets_cache_path()
+{
+    return (boost::filesystem::path(resources_dir()) / "profiles" / "system_presets.cache")
+               .make_preferred().string();
+}
+
+// static
+std::string PresetBundle::user_system_presets_cache_path()
+{
+    return (boost::filesystem::path(data_dir()) / PRESET_SYSTEM_DIR / "system_presets.cache")
+               .make_preferred().string();
+}
+
+// static
+std::string PresetBundle::compute_system_presets_cache_key(const std::string& system_dir)
+{
+    // Sorted map so key is stable regardless of directory iteration order.
+    std::map<std::string, std::string> keys;
+    try {
+        for (const auto& e : boost::filesystem::directory_iterator(system_dir)) {
+            if (Slic3r::is_json_file(e.path().string()))
+                keys[e.path().stem().string()] = get_vendor_cache_key(e.path().string());
+        }
+    } catch (const std::exception& ex) {
+        BOOST_LOG_TRIVIAL(warning) << "SystemPresetsCache: cannot scan " << system_dir << ": " << ex.what();
+    }
+    std::string combined;
+    for (const auto& [name, key] : keys)
+        combined += name + ":" + key + ";";
+    return combined;
+}
+
+// static
+bool PresetBundle::read_cache_blob(const std::string& path, std::string& out_blob)
+{
+    try {
+        boost::nowide::ifstream ifs(path, std::ios::binary);
+        if (!ifs.is_open())
+            return false;
+        CacheFileHeader fhdr;
+        if (!ifs.read(reinterpret_cast<char*>(&fhdr), sizeof(fhdr)))
+            return false;
+        if (fhdr.magic != SystemPresetsCache::CACHE_MAGIC)
+            return false;
+        if (fhdr.data_size == 0 || fhdr.data_size > 512u * 1024u * 1024u)
+            return false;
+        out_blob.assign(fhdr.data_size, '\0');
+        if (!ifs.read(&out_blob[0], static_cast<std::streamsize>(fhdr.data_size)))
+            return false;
+        boost::crc_32_type crc;
+        crc.process_bytes(out_blob.data(), out_blob.size());
+        if (crc.checksum() != fhdr.crc32) {
+            BOOST_LOG_TRIVIAL(warning) << "SystemPresetsCache: CRC mismatch: " << path;
+            return false;
+        }
+        return true;
+    } catch (const std::exception& e) {
+        BOOST_LOG_TRIVIAL(warning) << "SystemPresetsCache: read failed (" << path << "): " << e.what();
+        return false;
+    }
+}
+
+// static
+void PresetBundle::write_cache_blob(const std::string& path, const std::string& blob)
+{
+    boost::crc_32_type crc;
+    crc.process_bytes(blob.data(), blob.size());
+    try {
+        boost::filesystem::create_directories(boost::filesystem::path(path).parent_path());
+        boost::nowide::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            BOOST_LOG_TRIVIAL(warning) << "SystemPresetsCache: cannot open for writing: " << path;
+            return;
+        }
+        CacheFileHeader fhdr;
+        fhdr.magic     = SystemPresetsCache::CACHE_MAGIC;
+        fhdr.version   = SystemPresetsCache::CACHE_VERSION;
+        fhdr.data_size = static_cast<uint64_t>(blob.size());
+        fhdr.crc32     = crc.checksum();
+        ofs.write(reinterpret_cast<const char*>(&fhdr), sizeof(fhdr));
+        ofs.write(blob.data(), static_cast<std::streamsize>(blob.size()));
+    } catch (const std::exception& e) {
+        BOOST_LOG_TRIVIAL(warning) << "SystemPresetsCache: write failed (" << path << "): " << e.what();
+    }
+}
+
+// Apply one VendorPresetGroup from a loaded cache into this PresetBundle's collections.
+static void apply_vendor_preset_group(VendorPresetGroup&       grp,
+                                       const VendorProfile*     vp,
+                                       PresetCollection&        prints_coll,
+                                       PresetCollection&        filaments_coll,
+                                       PrinterPresetCollection& printers_coll,
+                                       PresetCollection&        sla_prints_coll,
+                                       PresetCollection&        sla_materials_coll)
+{
+    auto apply = [&](std::vector<Preset>& cached, PresetCollection& coll, bool is_filaments) {
+        for (Preset& cp : cached) {
+            // Reserve a slot in the collection, then move the fully-deserialized
+            // preset into it so all serialized fields are transferred at once.
+            // Only vendor (a raw pointer, excluded from serialization) is patched after.
+            DynamicPrintConfig config = cp.config;
+            Preset& p = coll.load_preset(cp.file, cp.name, std::move(config), false, cp.version);
+            const std::string alias = cp.alias;
+            p        = std::move(cp);
+            p.vendor = vp;
+            if (is_filaments)
+                coll.set_printer_hold_alias(alias, p);
+        }
+    };
+    apply(grp.prints,        prints_coll,        false);
+    apply(grp.filaments,     filaments_coll,      true);
+    apply(grp.printers,      printers_coll,       false);
+    apply(grp.sla_prints,    sla_prints_coll,     false);
+    apply(grp.sla_materials, sla_materials_coll,  false);
+}
+
+bool PresetBundle::try_load_system_presets_from_cache(const std::string& expected_key)
+{
+    auto try_path = [&](const std::string& path) -> bool {
+        std::string blob;
+        if (!read_cache_blob(path, blob))
+            return false;
+        try {
+            std::istringstream iss(blob);
+            cereal::BinaryInputArchive ar(iss);
+            SystemPresetsCache cache;
+            ar(cache);
+            if (!cache.is_valid(expected_key))
+                return false;
+
+            this->reset(false);
+            vendors = std::move(cache.vendors);
+
+            for (auto& [vendor_id, grp] : cache.preset_groups) {
+                auto it = vendors.find(vendor_id);
+                if (it == vendors.end()) continue;
+                apply_vendor_preset_group(grp, &it->second,
+                                          prints, filaments, printers,
+                                          sla_prints, sla_materials);
+            }
+            m_config_maps      = std::move(cache.config_maps);
+            m_filament_id_maps = std::move(cache.filament_id_maps);
+            return true;
+        } catch (const std::exception& e) {
+            BOOST_LOG_TRIVIAL(warning) << "SystemPresetsCache: apply failed (" << path << "): " << e.what();
+            return false;
+        }
+    };
+
+    if (try_path(user_system_presets_cache_path()))
+        return true;
+    if (try_path(bundled_system_presets_cache_path())) {
+        // Promote bundled cache to user path so future loads skip JSON parse.
+        const std::string user_path = user_system_presets_cache_path();
+        const std::string bundled_path = bundled_system_presets_cache_path();
+        try {
+            boost::filesystem::create_directories(
+                boost::filesystem::path(user_path).parent_path());
+            boost::filesystem::copy_file(bundled_path, user_path,
+                boost::filesystem::copy_options::overwrite_existing);
+        } catch (const std::exception& e) {
+            BOOST_LOG_TRIVIAL(warning) << "SystemPresetsCache: promote failed: " << e.what();
+        }
+        return true;
+    }
+    return false;
+}
+
+PresetBundle::SaveCacheResult PresetBundle::save_system_presets_cache(
+    const std::string& profiles_dir, const std::string& output_path) const
+{
+    SystemPresetsCache cache;
+    cache.config_options_count = static_cast<uint32_t>(print_config_def.options.size());
+    cache.bundle_key           = compute_system_presets_cache_key(profiles_dir);
+    cache.vendors              = vendors;
+    cache.config_maps          = m_config_maps;
+    cache.filament_id_maps     = m_filament_id_maps;
+
+    auto fill = [&](const PresetCollection& coll,
+                    std::vector<Preset> VendorPresetGroup::*field) {
+        for (const Preset& p : coll())
+            if (p.is_system && p.vendor)
+                (cache.preset_groups[p.vendor->id].*field).push_back(p);
+    };
+    fill(prints,        &VendorPresetGroup::prints);
+    fill(filaments,     &VendorPresetGroup::filaments);
+    fill(sla_prints,    &VendorPresetGroup::sla_prints);
+    fill(sla_materials, &VendorPresetGroup::sla_materials);
+    // PrinterPresetCollection is a PresetCollection subclass; iterate directly.
+    for (const Preset& p : printers())
+        if (p.is_system && p.vendor)
+            cache.preset_groups[p.vendor->id].printers.push_back(p);
+
+    std::ostringstream oss;
+    { cereal::BinaryOutputArchive ar(oss); ar(cache); }
+    const std::string blob = oss.str();
+    write_cache_blob(output_path, blob);
+
+    SaveCacheResult result;
+    // Verify: read back and check validity.
+    if (std::string vblob; read_cache_blob(output_path, vblob)) {
+        try {
+            std::istringstream iss(vblob);
+            cereal::BinaryInputArchive ar(iss);
+            SystemPresetsCache v; ar(v);
+            result.ok = v.is_valid(cache.bundle_key);
+        } catch (...) {}
+    }
+    for (const auto& [vid, grp] : cache.preset_groups) {
+        result.print_presets    += grp.prints.size();
+        result.filament_presets += grp.filaments.size();
+        result.printer_presets  += grp.printers.size();
+    }
+    return result;
+}
+
+// static
+bool PresetBundle::load_system_presets_cache_for_guide(const std::string& cache_path,
+                                                        PresetBundle&      out_bundle)
+{
+    std::string blob;
+    if (!read_cache_blob(cache_path, blob))
+        return false;
+    try {
+        std::istringstream iss(blob);
+        cereal::BinaryInputArchive ar(iss);
+        SystemPresetsCache cache;
+        ar(cache);
+        if (cache.cache_version != SystemPresetsCache::CACHE_VERSION)
+            return false;
+
+        out_bundle.vendors = std::move(cache.vendors);
+        for (auto& [vendor_id, grp] : cache.preset_groups) {
+            auto it = out_bundle.vendors.find(vendor_id);
+            if (it == out_bundle.vendors.end()) continue;
+            apply_vendor_preset_group(grp, &it->second,
+                                      out_bundle.prints,
+                                      out_bundle.filaments,
+                                      out_bundle.printers,
+                                      out_bundle.sla_prints,
+                                      out_bundle.sla_materials);
+        }
+        return !out_bundle.vendors.empty();
+    } catch (const std::exception& e) {
+        BOOST_LOG_TRIVIAL(warning) << "SystemPresetsCache: guide load failed (" << cache_path << "): " << e.what();
+        return false;
+    }
+}
+
 } // namespace Slic3r

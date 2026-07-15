@@ -13,6 +13,7 @@
 #include <boost/filesystem/path.hpp>
 #include <unordered_set>
 
+
 #define DEFAULT_USER_FOLDER_NAME "default"
 #define BUNDLE_STRUCTURE_JSON_NAME "bundle_structure.json"
 
@@ -170,6 +171,32 @@ struct PresetBundleMetadata
 class PresetBundle
 {
 public:
+    // ---- System presets single-bundle cache --------------------------------
+    // All vendor profiles + all system presets in one file.
+    //   Bundled (CI): resources/profiles/system_presets.cache
+    //   User runtime: data_dir/system/system_presets.cache
+
+    struct SaveCacheResult {
+        bool   ok               = false;
+        size_t print_presets    = 0;
+        size_t filament_presets = 0;
+        size_t printer_presets  = 0;
+    };
+
+    static std::string bundled_system_presets_cache_path();
+    static std::string user_system_presets_cache_path();
+
+    // Capture the currently-loaded PresetBundle and write a single-bundle cache
+    // to output_path. profiles_dir contains the vendor JSON files (for the key).
+    // Used by generate_system_cache and tests.
+    SaveCacheResult save_system_presets_cache(const std::string& profiles_dir,
+                                              const std::string& output_path) const;
+
+    // Load a single-bundle cache into out_bundle for the guide wizard.
+    // Returns false if the cache is missing, stale, or corrupt.
+    static bool load_system_presets_cache_for_guide(const std::string& cache_path,
+                                                    PresetBundle&      out_bundle);
+
     static DynamicPrintConfig construct_full_config(Preset                         &in_printer_preset,
                                                     Preset                         &in_print_preset,
                                                     const DynamicPrintConfig       &project_config,
@@ -522,6 +549,15 @@ public:
     bool check_preset_references() const;
 
 private:
+    // Compute combined invalidation key from all vendor JSON files in system_dir.
+    static std::string compute_system_presets_cache_key(const std::string& system_dir);
+    // Try user cache then bundled cache; apply all presets on hit.
+    bool try_load_system_presets_from_cache(const std::string& expected_key);
+    // Read raw cache blob: verify magic, size, CRC.
+    static bool read_cache_blob(const std::string& path, std::string& out_blob);
+    // Write a cache blob with the standard 20-byte file header.
+    static void write_cache_blob(const std::string& path, const std::string& blob);
+
     // Orca: validation only - flag any printer with two or more compatible
     // filament presets sharing one filament_id (ambiguous AMS subtype match).
     bool check_duplicate_filament_subtypes() const;
