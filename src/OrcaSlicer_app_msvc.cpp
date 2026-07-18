@@ -422,6 +422,14 @@ int wmain(int argc, wchar_t **argv)
     _wsplitpath(path_to_exe, drive, dir, fname, ext);
     _wmakepath(path_to_exe, drive, dir, nullptr, nullptr);
 
+    wchar_t path_to_python[MAX_PATH + 1] = { 0 };
+    wcscpy(path_to_python, path_to_exe);
+    wcscat(path_to_python, L"python");
+    DWORD python_attrs = GetFileAttributesW(path_to_python);
+    if (python_attrs != INVALID_FILE_ATTRIBUTES && (python_attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        SetDllDirectoryW(path_to_python);
+    }
+
     // Elevated entry point: a UAC-elevated copy of ourselves (launched by the self-heal
     // below) runs ONLY the staging and exits, so it can write into a protected install
     // dir (Program Files) on behalf of the normal-user launch.
