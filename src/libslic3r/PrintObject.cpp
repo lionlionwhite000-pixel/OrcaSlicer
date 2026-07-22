@@ -8,7 +8,9 @@
 #include "ElephantFootCompensation.hpp"
 #include "Geometry.hpp"
 #include "I18N.hpp"
+#include "Color.hpp"
 #include "Layer.hpp"
+#include "MaterialType.hpp"
 #include "MutablePolygon.hpp"
 #include "PrintConfig.hpp"
 #include "SLA/IndexedMesh.hpp"
@@ -1535,7 +1537,10 @@ bool PrintObject::invalidate_state_by_config_options(
         } else if (
                opt_key == "flush_into_infill"
             || opt_key == "flush_into_objects"
-            || opt_key == "flush_into_support") {
+            || opt_key == "flush_into_support"
+            // Support ironing filament only changes which extruder prints the ironing pass, not the
+            // support geometry, so re-run tool ordering and G-code export without regenerating supports.
+            || opt_key == "support_ironing_filament") {
             invalidated |= m_print->invalidate_step(psWipeTower);
             invalidated |= m_print->invalidate_step(psGCodeExport);
         } else {
@@ -3712,7 +3717,106 @@ static void clamp_feature_filament_to_valid(ConfigOptionInt &opt, size_t num_ext
         opt.value = 1;
 }
 
-PrintObjectConfig PrintObject::object_config_from_model_object(const PrintObjectConfig &default_object_config, const ModelObject &object, size_t num_extruders, std::vector<int>& variant_index)
+// Resolve a "support_filament / support_interface_filament == Auto" object config into a concrete 1-based
+// extruder (or 0 for "Default"). The first requisite is that the support is a DIFFERENT material, i.e. it must
+// not bond to any of the object's materials (so it detaches cleanly) - this also rules out picking the same
+// soluble material when the object itself is soluble. Among those non-bonding candidates the preference order
+// is: soluble, then known-incompatible with every object material, then unknown compatibility. When several
+// filaments fall in the same tier, the one closest in colour to the object is chosen. If no different material
+// is available (only same-type filaments), it uses the object's own material - the exact same filament, not just
+// the same type - to avoid color mixing. Falls back to "Default" (0) only when support is disabled, on
+// single-extruder-multi-material printers, or with a single filament.
+// exclude_extruder (1-based, 0 = none) drops a filament from the candidate set - used to keep the support base
+// off the interface filament when "Avoid interface filament for base" is enabled.
+static int resolve_auto_support_filament(const PrintObjectConfig &config, const ModelObject &object, size_t num_extruders, const PrintConfig &print_config, int exclude_extruder = 0)
+{
+    if (!config.enable_support.value || print_config.single_extruder_multi_material.value || num_extruders <= 1)
+        return 0;
+
+    const std::vector<std::string> &filament_types = print_config.filament_type.values;
+    const ConfigOptionBools &filament_soluble = print_config.filament_soluble;
+    auto type_of = [&](int extruder_1based) -> std::string {
+        const size_t idx = (size_t)(extruder_1based - 1);
+        return idx < filament_types.size() ? filament_types[idx] : std::string();
+    };
+    auto is_soluble = [&](int extruder_1based) -> bool {
+        const size_t idx = (size_t)(extruder_1based - 1);
+        return idx < filament_soluble.values.size() && filament_soluble.get_at(idx);
+    };
+
+    // Materials the object is actually printed with (1-based extruder ids).
+    std::set<int> object_extruders;
+    for (const ModelVolume *volume : object.volumes) {
+        if (!volume->is_model_part())
+            continue;
+        if (int e = volume->extruder_id(); e > 0)
+            object_extruders.insert(e);
+        for (int e : volume->get_extruders()) // per-face (MMU) painted extruders
+            if (e > 0)
+                object_extruders.insert(e);
+    }
+    if (object_extruders.empty())
+        object_extruders.insert(1);
+
+    // Reference colour = the object's primary material colour. Within a tier, the candidate closest to it wins.
+    const std::vector<std::string> &filament_colours = print_config.filament_colour.values;
+    auto colour_at = [&](int extruder_1based, ColorRGB &out) -> bool {
+        const size_t idx = (size_t)(extruder_1based - 1);
+        return idx < filament_colours.size() && decode_color(filament_colours[idx], out);
+    };
+    ColorRGB ref_colour;
+    const bool have_ref = colour_at(*object_extruders.begin(), ref_colour);
+    auto colour_distance = [&](int cand) -> float {
+        ColorRGB c;
+        if (!have_ref || !colour_at(cand, c))
+            return 0.f; // no comparable colours: keep insertion order (lowest extruder wins)
+        const float dr = c.r() - ref_colour.r(), dg = c.g() - ref_colour.g(), db = c.b() - ref_colour.b();
+        return dr * dr + dg * dg + db * db;
+    };
+    // Keep, per tier, the closest-in-colour candidate seen so far.
+    auto consider = [](int &best_ext, float &best_dist, int cand, float dist) {
+        if (best_ext == 0 || dist < best_dist) { best_ext = cand; best_dist = dist; }
+    };
+
+    int   best_soluble = 0, best_incompatible = 0, best_unknown = 0;
+    float dist_soluble = 0.f, dist_incompatible = 0.f, dist_unknown = 0.f;
+    for (int cand = 1; cand <= (int)num_extruders; ++cand) {
+        if (cand == exclude_extruder)
+            continue;
+        const std::string cand_type = type_of(cand);
+        // First requisite: a different material, i.e. it must not bond to any of the object's materials.
+        bool bonds_with_any = false;
+        bool all_incompatible = true;
+        for (int e : object_extruders) {
+            const MaterialCompatibility c = MaterialType::compatibility(cand_type, type_of(e));
+            if (c == MaterialCompatibility::Compatible) { bonds_with_any = true; break; }
+            if (c != MaterialCompatibility::Incompatible) all_incompatible = false; // Unknown
+        }
+        if (bonds_with_any)
+            continue;
+        // Among the non-bonding candidates: prefer soluble, then known-incompatible, then unknown compatibility;
+        // within a tier, prefer the one closest in colour to the object.
+        const float dist = colour_distance(cand);
+        if (is_soluble(cand)) {
+            consider(best_soluble, dist_soluble, cand, dist);
+        } else if (all_incompatible) {
+            consider(best_incompatible, dist_incompatible, cand, dist);
+        } else {
+            consider(best_unknown, dist_unknown, cand, dist);
+        }
+    }
+
+    if (best_soluble != 0)
+        return best_soluble;
+    if (best_incompatible != 0)
+        return best_incompatible;
+    if (best_unknown != 0)
+        return best_unknown;
+    // Only same-material filaments are available: use the object's own material (the exact same filament) to avoid color mixing.
+    return *object_extruders.begin();
+}
+
+PrintObjectConfig PrintObject::object_config_from_model_object(const PrintObjectConfig &default_object_config, const ModelObject &object, size_t num_extruders, std::vector<int>& variant_index, const PrintConfig *print_config)
 {
     PrintObjectConfig config = default_object_config;
     {
@@ -3720,9 +3824,21 @@ PrintObjectConfig PrintObject::object_config_from_model_object(const PrintObject
         src_normalized.normalize_fdm();
         update_static_print_config_from_dynamic(config, src_normalized, variant_index, print_options_with_variant, 1);
     }
+    // Resolve the "Auto" support filaments to concrete extruders before anything downstream reads them.
+    // Interface and ironing resolve first and unconstrained; the base resolves last so that, when
+    // "Avoid interface filament for base" is enabled, it can be kept off the interface's chosen filament.
+    if (config.support_interface_filament.value == SUPPORT_FILAMENT_AUTO)
+        config.support_interface_filament.value = print_config ? resolve_auto_support_filament(config, object, num_extruders, *print_config) : 0;
+    if (config.support_ironing_filament.value == SUPPORT_FILAMENT_AUTO)
+        config.support_ironing_filament.value = print_config ? resolve_auto_support_filament(config, object, num_extruders, *print_config) : 0;
+    if (config.support_filament.value == SUPPORT_FILAMENT_AUTO) {
+        const int exclude = config.support_interface_not_for_body.value ? config.support_interface_filament.value : 0;
+        config.support_filament.value = print_config ? resolve_auto_support_filament(config, object, num_extruders, *print_config, exclude) : 0;
+    }
     // Clamp invalid extruders to the default extruder (with index 1).
     clamp_exturder_to_default(config.support_filament,           num_extruders);
     clamp_exturder_to_default(config.support_interface_filament, num_extruders);
+    clamp_exturder_to_default(config.support_ironing_filament,   num_extruders);
     return config;
 }
 
@@ -3906,7 +4022,7 @@ SlicingParameters PrintObject::slicing_parameters(const DynamicPrintConfig &full
 	default_region_config.apply(full_config, true);
     // BBS
 	size_t              filament_extruders = print_config.filament_diameter.size();
-	object_config = object_config_from_model_object(object_config, model_object, filament_extruders, variant_index);
+	object_config = object_config_from_model_object(object_config, model_object, filament_extruders, variant_index, &print_config);
 
 	std::vector<unsigned int> object_extruders;
 	for (const ModelVolume* model_volume : model_object.volumes)

@@ -20,6 +20,7 @@
 #include "libslic3r.h"
 #include "LocalesUtils.hpp"
 #include "libslic3r/format.hpp"
+#include "MaterialType.hpp"
 #include "Time.hpp"
 #include "GCode/ExtrusionProcessor.hpp"
 #include <algorithm>
@@ -5693,36 +5694,45 @@ LayerResult GCode::process_layer(
                     }
                 }
 
-                // BBS: try to print support base with a filament other than interface filament
+                // Default ("don't care") support/interface uses the supported object's own material.
+                unsigned int object_extruder = first_extruder_id;
+                if (const std::vector<unsigned int> obj_extruders = object.object_extruders(); !obj_extruders.empty())
+                    object_extruder = obj_extruders.front();
+
+                // The object may switch filament or colour mid-print, so its filament might not be extruded on
+                // this layer at all. Prefer a compatible (bonding) filament that is already used on this layer
+                // to avoid an extra tool change; if none is, keep the object's own filament.
+                if (std::find(layer_tools.extruders.begin(), layer_tools.extruders.end(), object_extruder) == layer_tools.extruders.end()) {
+                    const std::string &object_type = print.config().filament_type.get_at(object_extruder);
+                    for (unsigned int extruder_id : layer_tools.extruders)
+                        if (MaterialType::compatibility(print.config().filament_type.get_at(extruder_id), object_type) == MaterialCompatibility::Compatible) {
+                            object_extruder = extruder_id;
+                            break;
+                        }
+                }
+
+                // The support base defaults to the object's own material, but avoids the interface filament (and soluble filaments) to keep them distinct.
                 if (support_dontcare && !interface_dontcare) {
-                    unsigned int dontcare_extruder = first_extruder_id;
-                    for (unsigned int extruder_id : layer_tools.extruders) {
-                        if (print.config().filament_soluble.get_at(extruder_id))
-                            continue;
-
-                        //BBS: now we don't consider interface filament used in other object
-                        if (extruder_id == interface_extruder)
-                            continue;
-
-                        dontcare_extruder = extruder_id;
-                        break;
+                    unsigned int dontcare_extruder = object_extruder;
+                    if (dontcare_extruder == interface_extruder || print.config().filament_soluble.get_at(dontcare_extruder)) {
+                        for (unsigned int extruder_id : layer_tools.extruders) {
+                            if (print.config().filament_soluble.get_at(extruder_id))
+                                continue;
+                            //BBS: now we don't consider interface filament used in other object
+                            if (extruder_id == interface_extruder)
+                                continue;
+                            dontcare_extruder = extruder_id;
+                            break;
+                        }
                     }
-                #if 0
-                    //BBS: not found a suitable extruder in current layer ,dontcare_extruider==first_extruder_id==interface_extruder
-                    if (dontcare_extruder == interface_extruder && (object.config().support_interface_not_for_body && object.config().support_interface_filament.value!=0)) {
-                        // BBS : get a suitable extruder from other layer
-                        auto all_extruders = print.extruders();
-                        dontcare_extruder = get_next_extruder(dontcare_extruder, all_extruders);
-                    }
-                #endif
 
                     if (support_dontcare)
                         support_extruder = dontcare_extruder;
                 }
                 else if (support_dontcare || interface_dontcare) {
-                    // Some support will be printed with "don't care" material, preferably non-soluble.
-                    // Is the current extruder assigned a soluble filament?
-                    unsigned int dontcare_extruder = first_extruder_id;
+                    // Some support will be printed with "don't care" material: the object's own material,
+                    // preferably non-soluble and non-support.
+                    unsigned int dontcare_extruder = object_extruder;
                     if (print.config().filament_soluble.get_at(dontcare_extruder)) {
                         // The last extruder printed on the previous layer extrudes soluble filament.
                         // Try to find a non-soluble extruder on the same layer.
@@ -5749,6 +5759,20 @@ LayerResult GCode::process_layer(
                 // Both the support and the support interface are printed with the same extruder, therefore
                 // the interface may be interleaved with the support base.
                 bool single_extruder = ! has_support || support_extruder == interface_extruder;
+                // The extruder that actually prints the support interface (after don't-care resolution).
+                unsigned int interface_print_extruder = single_extruder ? (has_support ? support_extruder : interface_extruder) : interface_extruder;
+                // Support ironing extruder. "Default" (0) follows the support interface filament.
+                unsigned int ironing_extruder = object.config().support_ironing_filament.value > 0
+                    ? (unsigned int) (object.config().support_ironing_filament.value - 1)
+                    : interface_print_extruder;
+                // Does this layer actually carry ironing extrusions? (Ironing sits on the top interface.)
+                bool has_ironing = false;
+                for (const ExtrusionEntity *ee : support_layer.support_fills.entities)
+                    if (ee->role() == erIroning) { has_ironing = true; break; }
+                // Route ironing to its own group only when it differs from both the base and the interface extruders;
+                // otherwise it rides along with whichever group already uses the ironing extruder.
+                bool ironing_own_group = has_ironing && ironing_extruder != interface_print_extruder && (! has_support || ironing_extruder != support_extruder);
+
                 // Farthest-point timelapse: record the extruder for each support role so
                 // compute_farthest_point can attribute farthest support points correctly.
                 if (has_support) {
@@ -5756,17 +5780,27 @@ LayerResult GCode::process_layer(
                     support_filaments[{ &support_layer, erSupportTransition }] = support_extruder;
                 }
                 if (has_interface) {
-                    support_filaments[{ &support_layer, erSupportMaterialInterface }] =
-                        single_extruder ? (has_support ? support_extruder : interface_extruder) : interface_extruder;
+                    support_filaments[{ &support_layer, erSupportMaterialInterface }] = interface_print_extruder;
                 }
                 // Assign an extruder to the base.
                 ObjectByExtruder &obj = object_by_extruder(by_extruder, has_support ? support_extruder : interface_extruder, &layer_to_print - layers.data(), layers.size());
                 obj.support = &support_layer.support_fills;
                 obj.support_extrusion_role = single_extruder ? erMixed : erSupportMaterial;
+                // The base group prints ironing when ironing shares its extruder (single-extruder support, or a
+                // multi-extruder base whose filament matches the ironing filament).
+                obj.prints_ironing = has_ironing && ! ironing_own_group &&
+                    (single_extruder ? ironing_extruder == interface_print_extruder : ironing_extruder == support_extruder);
                 if (! single_extruder && has_interface) {
                     ObjectByExtruder &obj_interface = object_by_extruder(by_extruder, interface_extruder, &layer_to_print - layers.data(), layers.size());
                     obj_interface.support = &support_layer.support_fills;
                     obj_interface.support_extrusion_role = erSupportMaterialInterface;
+                    obj_interface.prints_ironing = has_ironing && ! ironing_own_group && ironing_extruder == interface_print_extruder;
+                }
+                if (ironing_own_group) {
+                    ObjectByExtruder &obj_ironing = object_by_extruder(by_extruder, ironing_extruder, &layer_to_print - layers.data(), layers.size());
+                    obj_ironing.support = &support_layer.support_fills;
+                    // The erIroning role makes extrude_support() emit only the ironing pass for this group.
+                    obj_ironing.support_extrusion_role = erIroning;
                 }
             }
         }
@@ -6179,14 +6213,19 @@ LayerResult GCode::process_layer(
                     bool support_intf_overridden = wiping_extrusions.is_support_interface_overridden(layer_to_print.original_object);
 
                     ExtrusionRole support_extrusion_role = instance_to_print.object_by_extruder.support_extrusion_role;
-                    bool is_overridden = support_extrusion_role == erSupportMaterialInterface ? support_intf_overridden : support_overridden;
+                    // A dedicated ironing group (role erIroning) prints in the normal, non-wiping pass.
+                    bool is_overridden = support_extrusion_role == erSupportMaterialInterface ? support_intf_overridden
+                                       : support_extrusion_role == erIroning                 ? false
+                                       :                                                        support_overridden;
                     if (is_overridden == (print_wipe_extrusions != 0)) {
                         gcode += this->extrude_support(
-                            // support_extrusion_role is erSupportMaterial, erSupportTransition, erSupportMaterialInterface or erMixed for all extrusion paths.
+                            // support_extrusion_role is erSupportMaterial, erSupportTransition, erSupportMaterialInterface,
+                            // erIroning (dedicated ironing group) or erMixed for all extrusion paths.
                             *instance_to_print.object_by_extruder.support, support_extrusion_role);
 
-                        // Make sure ironing is the last
-                        if (support_extrusion_role == erMixed || support_extrusion_role == erSupportMaterialInterface) {
+                        // Make sure ironing is the last. It rides along with the base/interface group that shares its
+                        // extruder; a dedicated ironing group already emitted it above via its erIroning role.
+                        if (instance_to_print.object_by_extruder.prints_ironing) {
                             gcode += this->extrude_support(*instance_to_print.object_by_extruder.support, erIroning);
                         }
                     }

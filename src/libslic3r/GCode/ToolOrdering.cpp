@@ -9,6 +9,7 @@
 #include "MultiNozzleUtils.hpp"
 #include "Utils.hpp"
 #include "I18N.hpp"
+#include "MaterialType.hpp"
 
 #include <boost/log/trivial.hpp>
 
@@ -24,6 +25,7 @@
 #include <cassert>
 #include <limits>
 #include <algorithm>
+#include <map>
 #include <unordered_map>
 
 #include <libslic3r.h>
@@ -381,18 +383,75 @@ bool ToolOrdering::insert_wipe_tower_extruder()
 {
     if (!m_print_config_ptr || !m_print_config_ptr->enable_prime_tower)
         return false;
-    if (m_print_config_ptr->wipe_tower_filament == 0)
-        return false;
 
-    bool changed = false;
-    const unsigned int wipe_extruder = (unsigned int)(m_print_config_ptr->wipe_tower_filament - 1);
-    for (LayerTools &lt : m_layer_tools) {
-        if (lt.wipe_tower_partitions > 0) {
-            if (std::find(lt.extruders.begin(), lt.extruders.end(), wipe_extruder) == lt.extruders.end()) {
-                lt.extruders.emplace_back(wipe_extruder);
-                changed = true;
+    const bool auto_mode = m_print_config_ptr->wipe_tower_filament == 0;
+    int        resolved_extruder;
+    if (!auto_mode) {
+        resolved_extruder = m_print_config_ptr->wipe_tower_filament - 1;
+    } else {
+        // The BBL wipe tower (generate_new) keeps its walls consistent through its own
+        // adhesiveness-category blocks; only the generic tower needs a forced filament.
+        if (!m_print || m_print->wipe_tower_type() != WipeTowerType::Type2)
+            return false;
+        // Auto: resolve to the print's most used filament, so the tower structure is built from one
+        // consistent material instead of mixing incompatible ones layer by layer. Filament types are
+        // weighted by the number of layers they appear on, then the most used filament of the winning
+        // type is chosen. Soluble and support filaments never qualify.
+        std::map<std::string, size_t>  type_counts;
+        std::map<unsigned int, size_t> extruder_counts;
+        for (const LayerTools &lt : m_layer_tools)
+            for (unsigned int extruder_id : lt.extruders) {
+                if (m_print_config_ptr->filament_soluble.get_at(extruder_id) || m_print_config_ptr->filament_is_support.get_at(extruder_id))
+                    continue;
+                ++ type_counts[m_print_config_ptr->filament_type.get_at(extruder_id)];
+                ++ extruder_counts[extruder_id];
             }
+        std::string best_type;
+        size_t      best_count = 0;
+        for (const auto &[type, count] : type_counts)
+            if (count > best_count) {
+                best_count = count;
+                best_type  = type;
+            }
+        resolved_extruder = -1;
+        best_count        = 0;
+        for (const auto &[extruder_id, count] : extruder_counts)
+            if (m_print_config_ptr->filament_type.get_at(extruder_id) == best_type && count > best_count) {
+                best_count        = count;
+                resolved_extruder = int(extruder_id);
+            }
+        if (resolved_extruder < 0)
+            return false;
+    }
+    m_wipe_tower_extruder = resolved_extruder; // expose the resolved filament (see wipe_tower_extruder())
+
+    const unsigned int wipe_extruder = (unsigned int)resolved_extruder;
+    const std::string  wipe_type     = m_print_config_ptr->filament_type.get_at(wipe_extruder);
+    bool               changed       = false;
+    for (LayerTools &lt : m_layer_tools) {
+        if (lt.wipe_tower_partitions <= 0)
+            continue;
+        if (std::find(lt.extruders.begin(), lt.extruders.end(), wipe_extruder) != lt.extruders.end())
+            continue;
+        // Auto mode: if the layer already prints a filament that is the same type as, or compatible
+        // (bonds) with, the resolved one, the tower can finish with that instead of adding a filament
+        // change back to the resolved filament. Only force the change when nothing compatible is present.
+        if (auto_mode) {
+            bool has_compatible = false;
+            for (unsigned int e : lt.extruders) {
+                if (m_print_config_ptr->filament_soluble.get_at(e) || m_print_config_ptr->filament_is_support.get_at(e))
+                    continue;
+                const std::string t = m_print_config_ptr->filament_type.get_at(e);
+                if (t == wipe_type || MaterialType::compatibility(t, wipe_type) == MaterialCompatibility::Compatible) {
+                    has_compatible = true;
+                    break;
+                }
+            }
+            if (has_compatible)
+                continue;
         }
+        lt.extruders.emplace_back(wipe_extruder);
+        changed = true;
     }
     return changed;
 }
@@ -473,6 +532,7 @@ ToolOrdering::ToolOrdering(const PrintObject &object, unsigned int first_extrude
 
     // Collect extruders reuqired to print the layers. Add dontcare extruders
     this->collect_extruders(object, std::vector<std::pair<double, unsigned int>>());
+    this->ensure_dontcare_support_extruders(object);
 
     // BBS
     // Reorder the extruders to minimize tool switches.
@@ -536,6 +596,10 @@ ToolOrdering::ToolOrdering(const Print &print, unsigned int first_extruder, bool
     // Collect extruders reuqired to print the layers.
     for (auto object : print.objects())
         this->collect_extruders(*object, per_layer_extruder_switches);
+    // Custom per-layer tool changes (MultiAsSingle) fully dictate the extruder per layer; do not fight them.
+    if (per_layer_extruder_switches.empty())
+        for (auto object : print.objects())
+            this->ensure_dontcare_support_extruders(*object);
 
     // Reorder the extruders to minimize tool switches.
     std::vector<unsigned int> first_layer_tool_order;
@@ -817,14 +881,18 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
         ExtrusionRole role          = support_layer->support_fills.role();
         bool          has_support   = false;
         bool          has_interface = false;
+        bool          has_ironing   = false;
         for (const ExtrusionEntity *ee : support_layer->support_fills.entities) {
             ExtrusionRole er = ee->role();
             if (er == erSupportMaterial || er == erSupportTransition) has_support = true;
             if (er == erSupportMaterialInterface) has_interface = true;
-            if (has_support && has_interface) break;
+            if (er == erIroning) has_ironing = true;
+            if (has_support && has_interface && has_ironing) break;
         }
         unsigned int extruder_support   = object.config().support_filament.value;
         unsigned int extruder_interface = object.config().support_interface_filament.value;
+        // Support ironing extruder; "Default" (0) follows the interface filament.
+        unsigned int extruder_ironing   = object.config().support_ironing_filament.value;
         if (has_support) {
             if (extruder_support > 0 || !has_interface || extruder_interface == 0 || layer_tools.has_object)
                 layer_tools.extruders.push_back(extruder_support);
@@ -854,6 +922,7 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
             }
         }
         if (has_interface) layer_tools.extruders.push_back(extruder_interface);
+        if (has_ironing) layer_tools.extruders.push_back(extruder_ironing > 0 ? extruder_ironing : extruder_interface);
         if (has_support || has_interface) {
             layer_tools.has_support = true;
             layer_tools.wiping_extrusions().is_support_overriddable_and_mark(role, object);
@@ -867,6 +936,57 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
         // make sure that there are some tools for each object layer (e.g. tall wiping object will result in empty extruders vector)
         if (layer.extruders.empty() && layer.has_object)
             layer.extruders.emplace_back(0); // 0="dontcare" extruder - it will be taken care of in reorder_extruders
+    }
+}
+
+// "Don't care" (Default) support/interface is resolved in GCode::process_layer() to the supported object's
+// own filament, or to a compatible (bonding) filament already printing in the layer. On layers where neither
+// is planned (e.g. the object switched to an incompatible painted filament), the object's filament must be
+// added to the layer here, otherwise the support extrusions would be assigned to an extruder that is never
+// processed and silently dropped, leaving a gap in the support.
+// Must run after collect_extruders() finished for all objects, and before handle_dontcare_extruder().
+void ToolOrdering::ensure_dontcare_support_extruders(const PrintObject &object)
+{
+    const bool support_dontcare   = object.config().support_filament.value == 0;
+    const bool interface_dontcare = object.config().support_interface_filament.value == 0;
+    if (!support_dontcare && !interface_dontcare)
+        return;
+
+    // The object's own filament, 1-based. If unknown, GCode::process_layer() falls back to the
+    // layer's first extruder, which is always planned.
+    unsigned int object_extruder = 0;
+    if (const std::vector<unsigned int> obj_extruders = object.object_extruders(); !obj_extruders.empty())
+        object_extruder = obj_extruders.front() + 1;
+    if (object_extruder == 0)
+        return;
+
+    const PrintConfig &config      = object.print()->config();
+    const std::string &object_type = config.filament_type.get_at(object_extruder - 1);
+    for (const SupportLayer *support_layer : object.support_layers()) {
+        bool has_support = false, has_interface = false;
+        for (const ExtrusionEntity *ee : support_layer->support_fills.entities) {
+            ExtrusionRole er = ee->role();
+            if (er == erSupportMaterial || er == erSupportTransition) has_support = true;
+            if (er == erSupportMaterialInterface) has_interface = true;
+            if (has_support && has_interface) break;
+        }
+        if (!(has_support && support_dontcare) && !(has_interface && interface_dontcare))
+            continue;
+        LayerTools &layer_tools = tools_for_layer(support_layer->print_z);
+        bool        resolvable  = false;
+        for (unsigned int extruder_id : layer_tools.extruders) {
+            if (extruder_id == 0)
+                continue; // "don't care" marker
+            if (extruder_id == object_extruder ||
+                MaterialType::compatibility(config.filament_type.get_at(extruder_id - 1), object_type) == MaterialCompatibility::Compatible) {
+                resolvable = true;
+                break;
+            }
+        }
+        if (!resolvable) {
+            layer_tools.extruders.push_back(object_extruder);
+            sort_remove_duplicates(layer_tools.extruders);
+        }
     }
 }
 

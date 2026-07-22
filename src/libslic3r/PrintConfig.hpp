@@ -30,6 +30,10 @@
 
 namespace Slic3r {
 
+// Sentinel value for support_filament / support_interface_filament meaning "auto": pick, per object, a
+// filament whose material does not bond to the supported part (resolved to a concrete extruder at apply time).
+static constexpr int SUPPORT_FILAMENT_AUTO = -1;
+
 enum GCodeFlavor : unsigned char {
     gcfMarlinLegacy, 
     gcfKlipper, 
@@ -1154,6 +1158,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionEnum<InfillPattern>, support_ironing_pattern))
     ((ConfigOptionPercent,             support_ironing_flow))
     ((ConfigOptionFloat,               support_ironing_spacing))
+    ((ConfigOptionInt,                 support_ironing_filament))
     ((ConfigOptionFloat,               xy_hole_compensation))
     ((ConfigOptionFloat,               xy_contour_compensation))
     ((ConfigOptionBool,                flush_into_objects))

@@ -1118,6 +1118,64 @@ struct DynamicFilamentList : DynamicList
     }
 };
 
+// Same as DynamicFilamentList, but prepends an "Auto" entry (value SUPPORT_FILAMENT_AUTO). Used for the
+// support base/interface filaments, where "Auto" picks a non-bonding filament per object at slicing time.
+// "Auto" is hidden on single-extruder-multi-material printers, where it would be a no-op.
+struct DynamicSupportFilamentList : DynamicFilamentList
+{
+    bool m_show_auto = true; // whether the leading "Auto" entry is present (false on SEMM printers)
+
+    static bool printer_is_semm()
+    {
+        return wxGetApp().preset_bundle &&
+               wxGetApp().preset_bundle->printers.get_edited_preset().config.opt_bool("single_extruder_multi_material");
+    }
+
+    void apply_on(Choice *c) override
+    {
+        if (items.empty())
+            update(true);
+        m_show_auto = !printer_is_semm();
+        auto cb = dynamic_cast<ComboBox *>(c->window);
+        wxString old_selection = cb->GetStringSelection();
+        int old_index  = cb->GetSelection();
+        cb->Clear();
+        // Order: [Auto,] Default, then the filaments. "Default" (value 0) stays the default value.
+        if (m_show_auto)
+            cb->Append(_L("Auto"));
+        cb->Append(_L("Default"));
+        for (auto i : items)
+            cb->Append(i.first, i.second ? *i.second : wxNullBitmap);
+
+        if (old_index >= 0 && (unsigned int) old_index < cb->GetCount()) {
+            cb->SetSelection(old_index);
+            return;
+        }
+        int new_index = cb->FindString(old_selection);
+        cb->SetSelection(new_index != wxNOT_FOUND ? new_index : (m_show_auto ? 1 : 0)); // fall back to "Default"
+    }
+    wxString get_value(int index) override
+    {
+        wxString str;
+        // With Auto: index 0 = Auto, 1 = Default (value 0), i>=2 = filament (value i-1).
+        // Without Auto (SEMM): index 0 = Default (value 0), i>=1 = filament (value i).
+        if (m_show_auto)
+            str << (index == 0 ? SUPPORT_FILAMENT_AUTO : index - 1);
+        else
+            str << index;
+        return str;
+    }
+    int index_of(wxString value) override
+    {
+        long n = 0;
+        if (!value.ToLong(&n))
+            return -1;
+        if (n == SUPPORT_FILAMENT_AUTO)
+            return 0; // "Auto" if shown, otherwise falls back to "Default" at index 0
+        return (n >= 0 && n <= (long) items.size()) ? int(n) + (m_show_auto ? 1 : 0) : -1;
+    }
+};
+
 // Check if the machine supports Junction Deviation (Marlin firmware with machine_max_junction_deviation > 0)
 static bool has_junction_deviation(const DynamicPrintConfig* printer_config)
 {
@@ -1134,6 +1192,7 @@ static bool has_junction_deviation(const DynamicPrintConfig* printer_config)
 }
 
 static DynamicFilamentList dynamic_filament_list;
+static DynamicSupportFilamentList dynamic_support_filament_list;
 
 class AMSCountPopupWindow : public PopupWindow
 {
@@ -2355,8 +2414,9 @@ void Sidebar::update_sync_ams_btn_enable(wxUpdateUIEvent &e)
 Sidebar::Sidebar(Plater *parent)
     : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxSize(39 * wxGetApp().em_unit(), -1)), p(new priv(parent))
 {
-    Choice::register_dynamic_list("support_filament", &dynamic_filament_list);
-    Choice::register_dynamic_list("support_interface_filament", &dynamic_filament_list);
+    Choice::register_dynamic_list("support_filament", &dynamic_support_filament_list);
+    Choice::register_dynamic_list("support_interface_filament", &dynamic_support_filament_list);
+    Choice::register_dynamic_list("support_ironing_filament", &dynamic_support_filament_list);
     Choice::register_dynamic_list("outer_wall_filament_id", &dynamic_filament_list);
     Choice::register_dynamic_list("inner_wall_filament_id", &dynamic_filament_list);
     Choice::register_dynamic_list("sparse_infill_filament_id", &dynamic_filament_list);
@@ -4029,6 +4089,7 @@ void Sidebar::on_filaments_delete(size_t filament_id)
     p->m_panel_filament_title->Refresh();
     update_ui_from_settings();
     dynamic_filament_list.update();
+    dynamic_support_filament_list.update();
 }
 
 void Sidebar::add_filament() {
@@ -4407,6 +4468,7 @@ void Sidebar::sync_ams_list(bool is_from_big_sync_btn)
             wxGetApp().get_tab(Preset::TYPE_FILAMENT)->select_preset(wxGetApp().preset_bundle->filament_presets[0], false, "", false, true);
             wxGetApp().preset_bundle->export_selections(*wxGetApp().app_config);
             dynamic_filament_list.update();
+            dynamic_support_filament_list.update();
         }
         m_sync_dlg->set_check_dirty_fialment(false);
         dlg_res = m_sync_dlg->ShowModal();
@@ -4662,6 +4724,7 @@ void Sidebar::enable_nozzle_count_edit(bool enable)
 void Sidebar::update_dynamic_filament_list()
 {
     dynamic_filament_list.update();
+    dynamic_support_filament_list.update();
 }
 
 PlaterPresetComboBox* Sidebar::printer_combox()
@@ -5815,23 +5878,76 @@ Plater::priv::priv(Plater *q, MainFrame *main_frame)
     , main_frame(main_frame)
     //BBS: add bed_exclude_area
     , config(Slic3r::DynamicPrintConfig::new_from_defaults_keys({
-        "printable_area", "bed_exclude_area", "wrapping_exclude_area", "extruder_printable_area", "bed_custom_texture", "bed_custom_model", "print_sequence",
+        "printable_area",
+        "bed_exclude_area",
+        "wrapping_exclude_area",
+        "extruder_printable_area",
+        "bed_custom_texture",
+        "bed_custom_model",
+        "print_sequence",
         "extruder_clearance_radius",
-        "extruder_clearance_height_to_lid", "extruder_clearance_height_to_rod",
-		"nozzle_height", "skirt_type", "skirt_loops", "skirt_speed","min_skirt_length", "skirt_distance", "skirt_start_angle",
-        "brim_width", "brim_object_gap", "brim_flow_ratio", "brim_use_efc_outline", "combine_brims", "brim_type", "nozzle_diameter", "single_extruder_multi_material", "preferred_orientation",
-        "enable_prime_tower", "wipe_tower_x", "wipe_tower_y", "prime_tower_width", "prime_tower_brim_width", "prime_tower_skip_points", "prime_tower_enable_framework",
-        "prime_tower_infill_gap", "prime_volume",
-        "extruder_colour", "filament_colour", "filament_type", "material_colour", "printable_height", "extruder_printable_height", "printer_model", "printer_technology",
+        "extruder_clearance_height_to_lid",
+        "extruder_clearance_height_to_rod",
+        "nozzle_height",
+        "skirt_type",
+        "skirt_loops",
+        "skirt_speed","min_skirt_length",
+        "skirt_distance",
+        "skirt_start_angle",
+        "brim_width",
+        "brim_object_gap",
+        "brim_flow_ratio",
+        "brim_use_efc_outline",
+        "combine_brims",
+        "brim_type",
+        "nozzle_diameter",
+        "single_extruder_multi_material",
+        "preferred_orientation",
+        "enable_prime_tower",
+        "wipe_tower_x",
+        "wipe_tower_y",
+        "prime_tower_width",
+        "prime_tower_brim_width",
+        "prime_tower_skip_points",
+        "prime_tower_enable_framework",
+        "prime_tower_infill_gap",
+        "prime_volume",
+        "extruder_colour",
+        "filament_colour",
+        "filament_type",
+        "material_colour",
+        "printable_height",
+        "extruder_printable_height",
+        "printer_model",
+        "printer_technology",
         // These values are necessary to construct SlicingParameters by the Canvas3D variable layer height editor.
-        "layer_height", "initial_layer_print_height", "min_layer_height", "max_layer_height",
-        "wall_loops", "outer_wall_filament_id", "inner_wall_filament_id", "sparse_infill_density", "sparse_infill_filament_id", "top_shell_layers",
-        "enable_support", "support_filament", "support_interface_filament",
-        "support_top_z_distance", "support_bottom_z_distance", "raft_layers",
-        "wipe_tower_rotation_angle", "wipe_tower_cone_angle", "wipe_tower_extra_spacing", "wipe_tower_extra_flow", "wipe_tower_max_purge_speed",
-        "wipe_tower_wall_type", "wipe_tower_extra_rib_length","wipe_tower_rib_width","wipe_tower_fillet_wall",
+        "layer_height",
+        "initial_layer_print_height",
+        "min_layer_height",
+        "max_layer_height",
+        "wall_loops",
+        "outer_wall_filament_id",
+        "inner_wall_filament_id",
+        "sparse_infill_density",
+        "sparse_infill_filament_id",
+        "top_shell_layers",
+        "enable_support",
+        "support_filament",
+        "support_interface_filament",
+        "support_ironing_filament",
+        "support_top_z_distance",
+        "support_bottom_z_distance",
+        "raft_layers",
+        "wipe_tower_rotation_angle",
+        "wipe_tower_cone_angle",
+        "wipe_tower_extra_spacing",
+        "wipe_tower_extra_flow",
+        "wipe_tower_max_purge_speed",
+        "wipe_tower_wall_type",
+        "wipe_tower_extra_rib_length","wipe_tower_rib_width","wipe_tower_fillet_wall",
         "wipe_tower_filament",
-        "best_object_pos",  "master_extruder_id"
+        "best_object_pos",
+        "master_extruder_id"
         }))
     , sidebar(new Sidebar(q))
     , notification_manager(std::make_unique<NotificationManager>(q))
@@ -8903,6 +9019,7 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
     }
 
     background_process.fff_print()->set_check_multi_filaments_compatibility(wxGetApp().app_config->get("enable_high_low_temp_mixed_printing") == "false");
+    background_process.fff_print()->set_check_multi_filaments_material_compatibility(wxGetApp().app_config->get("enable_incompatible_material_mixed_printing") == "false");
 
     Print::ApplyStatus invalidated;
     const auto& preset_bundle = wxGetApp().preset_bundle;
@@ -17590,7 +17707,7 @@ void Plater::on_filaments_delete(size_t num_filaments, size_t filament_id, int r
     sidebar().on_filaments_delete(filament_id);
 
     // update global support filament
-    static const char *keys[] = {"support_filament", "support_interface_filament"};
+    static const char *keys[] = {"support_filament", "support_interface_filament", "support_ironing_filament"};
     for (auto key : keys)
         if (p->config->has(key)) {
             if(p->config->opt_int(key) == filament_id + 1)
@@ -17731,11 +17848,15 @@ void Plater::on_config_change(const DynamicPrintConfig &config)
             bed_shape_changed = true;
             update_scheduled = true;
         }
+        else if (opt_key == "single_extruder_multi_material") {
+            // The "Auto" support filament entry is hidden on SEMM printers; refresh the dropdowns.
+            dynamic_support_filament_list.update();
+            update_scheduled = true;
+        }
         else if (boost::starts_with(opt_key, "enable_prime_tower") ||
             boost::starts_with(opt_key, "prime_tower") ||
             boost::starts_with(opt_key, "wipe_tower") ||
             opt_key == "filament_minimal_purge_on_wipe_tower" ||
-            opt_key == "single_extruder_multi_material" ||
             // BBS
             opt_key == "prime_volume") {
             update_scheduled = true;
@@ -17763,7 +17884,7 @@ void Plater::on_config_change(const DynamicPrintConfig &config)
             update_scheduled = true;
         }
         // Orca: update when *_filament changed
-        else if (opt_key == "support_interface_filament" || opt_key == "support_filament" ||
+        else if (opt_key == "support_interface_filament" || opt_key == "support_filament" || opt_key == "support_ironing_filament" ||
                  opt_key == "outer_wall_filament_id" || opt_key == "inner_wall_filament_id" ||
                  opt_key == "sparse_infill_filament_id" || opt_key == "internal_solid_filament_id" ||
                  opt_key == "top_surface_filament_id" || opt_key == "bottom_surface_filament_id") {
@@ -18757,6 +18878,7 @@ void Plater::validate_current_plate(bool& model_fits, bool& validate_error)
         Polygons polygons;
         std::vector<std::pair<Polygon, float>> height_polygons;
         p->background_process.fff_print()->set_check_multi_filaments_compatibility(wxGetApp().app_config->get("enable_high_low_temp_mixed_printing") == "false");
+        p->background_process.fff_print()->set_check_multi_filaments_material_compatibility(wxGetApp().app_config->get("enable_incompatible_material_mixed_printing") == "false");
         StringObjectException err = p->background_process.validate(&warnings, &polygons, &height_polygons);
         // update string by type
         post_process_string_object_exception(err);

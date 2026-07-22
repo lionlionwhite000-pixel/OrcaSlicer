@@ -525,6 +525,12 @@ std::vector<unsigned int> Print::support_material_extruders() const
             	unsigned int i = (unsigned int)object->config().support_interface_filament - 1;
                 extruders.emplace_back((i >= num_extruders) ? 0 : i);
             }
+            // Support ironing may print with its own filament; "Default" (0) follows the interface filament,
+            // which is already accounted for above.
+            if (object->config().support_ironing && object->config().support_ironing_filament > 0) {
+                unsigned int i = (unsigned int)object->config().support_ironing_filament - 1;
+                extruders.emplace_back((i >= num_extruders) ? 0 : i);
+            }
         }
     }
 
@@ -1103,23 +1109,36 @@ FilamentCompatibilityType Print::check_multi_filaments_compatibility(
         resolved_range_highs[i] = range_high;
     }
 
+    bool any_temperature_mismatch = false;
+    bool any_unknown_material     = false;
     for (size_t i = 0; i < filament_count; ++i) {
         for (size_t j = i + 1; j < filament_count; ++j) {
+            // Material rule: known-incompatible materials never bond (e.g. PLA + PETG) and take
+            // precedence over everything else, so bail out immediately.
+            const MaterialCompatibility material = MaterialType::compatibility(filament_types[i], filament_types[j]);
+            if (material == MaterialCompatibility::Incompatible)
+                return FilamentCompatibilityType::IncompatibleMaterials;
+            if (material == MaterialCompatibility::Unknown)
+                any_unknown_material = true;
+
+            // Range rule: both filaments must sit within each other's recommended nozzle range.
             const bool i_temp_is_compatible_with_j =
                 resolved_temperatures[i] >= resolved_range_lows[j] &&
                 resolved_temperatures[i] <= resolved_range_highs[j];
             const bool j_temp_is_compatible_with_i =
                 resolved_temperatures[j] >= resolved_range_lows[i] &&
                 resolved_temperatures[j] <= resolved_range_highs[i];
-
-            if (i_temp_is_compatible_with_j && j_temp_is_compatible_with_i)
-                continue;
-
-            // Range-only rule: any pair outside mutual recommended ranges is incompatible.
-            return FilamentCompatibilityType::HighLowMixed;
+            if (!i_temp_is_compatible_with_j || !j_temp_is_compatible_with_i)
+                any_temperature_mismatch = true;
         }
     }
 
+    if (any_temperature_mismatch && any_unknown_material)
+        return FilamentCompatibilityType::HighLowMixedAndPossibleIncompatible;
+    if (any_temperature_mismatch)
+        return FilamentCompatibilityType::HighLowMixed;
+    if (any_unknown_material)
+        return FilamentCompatibilityType::PossibleIncompatibleMaterials;
     return FilamentCompatibilityType::Compatible;
 }
 
@@ -1167,10 +1186,52 @@ StringObjectException Print::check_multi_filament_valid(const Print& print)
     auto print_config = print.config();
     const std::string incompatible_temp_msg = L("Selected nozzle temperatures are incompatible. Each filament's nozzle temperature must fall within the recommended nozzle temperature range of the other filaments. Otherwise, nozzle clogging or printer damage may occur.");
     const std::string invalid_temp_range_msg = L("Invalid recommended nozzle temperature range. The lower bound must be lower than the upper bound.");
+    const std::string incompatible_materials_msg = L("Selected filament materials are incompatible. Only materials known to bond with each other (such as ASA and ABS) can be printed together. Otherwise, the printed parts may delaminate.");
+    const std::string possible_incompatible_materials_msg = L("Selected filament materials may not bond. Their compatibility is unknown, so the printed parts may delaminate.");
     const std::string incompatible_temp_msg_preferences_enable = L("If you still want to print, you can enable the option in Preferences / Control / Slicing / Remove mixed temperature restriction.");
+    const std::string incompatible_material_msg_preferences_enable = L("If you still want to print, you can enable the option in Preferences / Control / Slicing / Remove incompatible material type restriction.");
+    // Fills the exception for a non-compatible result. Temperature mismatches honour the "remove mixed
+    // temperature restriction" bypass; known-incompatible materials honour the "remove incompatible material
+    // type restriction" bypass; unknown material bonding on its own is only a soft warning. When a bypass is
+    // enabled the case becomes a warning, otherwise it is a blocking error. A Compatible result is left blank.
+    auto fill_exception = [&](FilamentCompatibilityType type, bool enable_mix_printing, bool enable_mix_incompatible_material, StringObjectException& ret) {
+        switch (type) {
+        case FilamentCompatibilityType::Compatible:
+            break;
+        case FilamentCompatibilityType::InvalidTemperatureRange:
+            ret.string = invalid_temp_range_msg;
+            break;
+        case FilamentCompatibilityType::IncompatibleMaterials:
+            if (enable_mix_incompatible_material) {
+                ret.string     = incompatible_materials_msg;
+                ret.is_warning = true;
+            } else {
+                ret.string = incompatible_materials_msg + " " + incompatible_material_msg_preferences_enable;
+            }
+            break;
+        case FilamentCompatibilityType::PossibleIncompatibleMaterials:
+            ret.string     = possible_incompatible_materials_msg;
+            ret.is_warning = true;
+            break;
+        case FilamentCompatibilityType::HighLowMixed:
+        case FilamentCompatibilityType::HighLowMixedAndPossibleIncompatible: {
+            std::string msg = incompatible_temp_msg;
+            if (type == FilamentCompatibilityType::HighLowMixedAndPossibleIncompatible)
+                msg += " " + possible_incompatible_materials_msg;
+            if (enable_mix_printing) {
+                ret.string     = msg;
+                ret.is_warning = true;
+            } else {
+                ret.string = msg + " " + incompatible_temp_msg_preferences_enable;
+            }
+            break;
+        }
+        }
+    };
     if(print_config.print_sequence == PrintSequence::ByObject) {// use ByObject valid under ByObject print sequence
-        bool has_incompatible_object = false;
+        FilamentCompatibilityType incompatible_type = FilamentCompatibilityType::Compatible;
         bool enable_mix_printing = !print.need_check_multi_filaments_compatibility();
+        bool enable_mix_incompatible_material = !print.need_check_multi_filaments_material_compatibility();
         StringObjectException ret;
 
         for (const auto &objectID_t : print.print_object_ids()) {
@@ -1191,6 +1252,8 @@ StringObjectException Print::check_multi_filament_valid(const Print& print)
                 assert(print_object->config().support_interface_filament >= 0);
                 if (print_object->config().support_interface_filament >= 1 && (unsigned int)print_object->config().support_interface_filament < num_extruders + 1)
                     obj_used_extruder_ids.insert((unsigned int) print_object->config().support_interface_filament - 1);
+                if (print_object->config().support_ironing && print_object->config().support_ironing_filament >= 1 && (unsigned int)print_object->config().support_ironing_filament < num_extruders + 1)
+                    obj_used_extruder_ids.insert((unsigned int) print_object->config().support_ironing_filament - 1);
             }
             std::vector<std::string> filament_types;
             std::vector<int> nozzle_temperatures;
@@ -1218,17 +1281,11 @@ StringObjectException Print::check_multi_filament_valid(const Print& print)
                 return ret;
             }
             if (compatibility != FilamentCompatibilityType::Compatible) {
-                has_incompatible_object = true;
+                incompatible_type = compatibility;
                 break;
             }
         }
-        if (has_incompatible_object){
-            if (enable_mix_printing) {
-                ret.string     = incompatible_temp_msg;
-                ret.is_warning = true;
-            } else
-                ret.string = incompatible_temp_msg + " " + incompatible_temp_msg_preferences_enable;
-        }
+        fill_exception(incompatible_type, enable_mix_printing, enable_mix_incompatible_material, ret);
         return ret;
     }
     std::vector<unsigned int> extruders = print.extruders();
@@ -1253,23 +1310,11 @@ StringObjectException Print::check_multi_filament_valid(const Print& print)
         nozzle_temperature_range_lows,
         nozzle_temperature_range_highs);
     bool enable_mix_printing = !print.need_check_multi_filaments_compatibility();
+    bool enable_mix_incompatible_material = !print.need_check_multi_filaments_material_compatibility();
 
     StringObjectException ret;
 
-    if (compatibility == FilamentCompatibilityType::InvalidTemperatureRange) {
-        ret.string = invalid_temp_range_msg;
-        return ret;
-    }
-
-    if(compatibility != FilamentCompatibilityType::Compatible){
-        if(enable_mix_printing){
-            ret.string = incompatible_temp_msg;
-            ret.is_warning = true;
-        }
-        else{
-            ret.string = incompatible_temp_msg + " " + incompatible_temp_msg_preferences_enable;
-        }
-    }
+    fill_exception(compatibility, enable_mix_printing, enable_mix_incompatible_material, ret);
 
     return ret;
 }
@@ -4245,6 +4290,12 @@ void Print::_make_wipe_tower()
         // Initialize the wipe tower.
         WipeTower2 wipe_tower(m_config, m_default_region_config, m_plate_index, m_origin, wipe_volumes,
                               m_wipe_tower_data.tool_ordering.first_extruder());
+        // In auto mode ("wipe_tower_filament" == 0) the tower finishes each layer with the most used
+        // filament type, or a compatible one already on the layer. The tool ordering resolved that
+        // filament and planned it onto layers that had nothing compatible, so a matching filament is
+        // always available and incompatible materials are never used for the tower structure.
+        if (int e = m_wipe_tower_data.tool_ordering.wipe_tower_extruder(); e >= 0)
+            wipe_tower.set_most_used_filament_type(m_config.filament_type.get_at(e));
 
         // wipe_tower.set_retract();
         // wipe_tower.set_zhop();
