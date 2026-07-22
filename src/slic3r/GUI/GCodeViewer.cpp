@@ -5,10 +5,12 @@
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Geometry.hpp"
+#include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/LocalesUtils.hpp"
 #include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/IMEXHelpers.hpp"
 //BBS: add convex hull logic for toolpath check
 #include "libslic3r/Geometry/ConvexHull.hpp"
 
@@ -43,6 +45,7 @@
 
 #include <array>
 #include <algorithm>
+#include <sstream>
 #include <cmath>
 #include <chrono>
 
@@ -964,6 +967,9 @@ void GCodeViewer::SequentialView::render(const bool has_render_path, float legen
         // marker.set_world_offset(current_offset);
         marker.render(canvas_width, canvas_height, view_type);
         marker.render_position_window(viewer, canvas_width, canvas_height, view_type);
+        // IDEX/IQEX secondary carriage markers
+        for (auto& sec : m_imex_secondary_markers)
+            sec.render(canvas_width, canvas_height, view_type);
     }
 
     //float bottom = wxGetApp().plater()->get_current_canvas3D()->get_canvas_size().get_height();
@@ -1018,6 +1024,7 @@ void GCodeViewer::init(ConfigOptionMode mode, PresetBundle* preset_bundle)
         }
     }
 
+    m_marker_filename = filename;
     m_sequential_view.marker.init(filename);
 
     // initializes point sizes
@@ -1604,8 +1611,372 @@ void GCodeViewer::render(int canvas_width, int canvas_height, int right_margin)
     const libvgcode::PathVertex& curr_vertex = m_viewer.get_current_vertex();
     m_sequential_view.marker.set_world_position(libvgcode::convert(curr_vertex.position));
     m_sequential_view.marker.set_z_offset(m_z_offset + 0.5f);
+
+    // IDEX/IQEX: compute all carriage positions; update secondary nozzle markers;
+    // carriage_box_draws is populated for toolhead footprint rendering after sequential_view.render().
+    // Okabe-Ito colorblind-safe palette — excludes orange (#E69F00) and sky blue (#56B4E9)
+    // which are used by the bed zone fills, ensuring the markers contrast against the background.
+    static const std::array<ColorRGBA, 4> s_carriage_colors = {{
+        { 1.000f, 1.000f, 1.000f, 0.65f },   // primary      — white
+        { 0.941f, 0.894f, 0.259f, 0.65f },   // secondary 1  — yellow       (#F0E442)
+        { 0.835f, 0.369f, 0.000f, 0.65f },   // secondary 2  — vermilion    (#D55E00)
+        { 0.800f, 0.475f, 0.655f, 0.65f },   // secondary 3  — reddish purple (#CC79A7)
+    }};
+    struct CarriageDraw { Vec3f pos; ColorRGBA color; float box_offset_x = 0.0f; float box_offset_y = 0.0f; };
+    std::vector<CarriageDraw> carriage_box_draws;
+    float imex_box_wx = 0.0f, imex_box_wy = 0.0f;
+    {
+        PresetBundle* preset_bundle = wxGetApp().preset_bundle;
+        bool imex_active = false;
+        if (preset_bundle && m_sequential_view.m_show_marker) {
+            const DynamicPrintConfig& printer_cfg = preset_bundle->printers.get_edited_preset().config;
+            auto* is_imex_opt = printer_cfg.opt<ConfigOptionBool>("is_imex");
+            if (is_imex_opt && is_imex_opt->value) {
+                const DynamicPrintConfig& process_cfg = preset_bundle->prints.get_edited_preset().config;
+                auto* mode_opt = process_cfg.opt<ConfigOptionString>("imex_parallel_mode");
+                std::string mode = mode_opt ? mode_opt->value : kImexPrimaryMode;
+                // Per-plate mode overrides the process preset.
+                if (auto* plate = wxGetApp().plater()->get_partplate_list().get_curr_plate()) {
+                    std::string plate_mode = plate->get_imex_mode();
+                    if (plate_mode != kImexPrimaryMode)
+                        mode = plate_mode;
+                }
+
+                if (mode != m_imex_last_mode) {
+                    m_sequential_view.m_imex_secondary_markers.clear();
+                    m_imex_last_mode = mode;
+                }
+
+                // Firmware-managed-zones centers the slice at bed origin, so prim_pos
+                // and the preview toolpaths sit in a shifted frame relative to the
+                // plate-local bed bounds the zone math uses. Computing secondaries here
+                // would place them off-bed. The firmware physically fans the centered
+                // toolpath out into the zones, so the centered preview with no
+                // secondaries is the honest representation.
+                auto* fw_opt = printer_cfg.opt<ConfigOptionBool>("imex_firmware_managed_zones");
+                const bool firmware_managed = fw_opt && fw_opt->value;
+
+                if (!firmware_managed && !mode.empty() && mode != kImexPrimaryMode) {
+                    auto* mode_names_opt   = printer_cfg.opt<ConfigOptionStrings>("imex_mode_names");
+                    auto* active_tools_opt = printer_cfg.opt<ConfigOptionStrings>("imex_mode_active_tools");
+
+                    auto* tpg_opt = printer_cfg.opt<ConfigOptionInt>("imex_tools_per_gantry");
+                    auto* gc_opt  = printer_cfg.opt<ConfigOptionInt>("imex_gantry_count");
+                    auto* wx_opt  = printer_cfg.opt<ConfigOptionFloat>("imex_nozzle_clearance_x");
+                    auto* wy_opt  = printer_cfg.opt<ConfigOptionFloat>("imex_nozzle_clearance_y");
+                    int tools_per_gantry = tpg_opt ? std::max(1, tpg_opt->value) : 1;
+                    int gantry_count     = gc_opt  ? std::max(1, gc_opt->value)  : 1;
+                    imex_box_wx = wx_opt ? (float)wx_opt->value : 30.0f;
+                    imex_box_wy = wy_opt ? (float)wy_opt->value : 30.0f;
+
+                    // Parse "idx:P/C/M" via shared helpers — matches PartPlate::calc_imex_zones.
+                    // Secondary state is 2=Copy / 3=Mirror to match the legacy encoding used
+                    // downstream for marker color selection.
+                    int pri_tool = -1;
+                    std::vector<int> sec_tool_ids;
+                    std::map<int,int> sec_tool_states; // tool_id -> 2=Copy, 3=Mirror
+                    std::set<int>     sec_aggregated;  // representatives standing in for a whole gantry
+                    // Which tools SIZE the grid is a different question from which tools get a
+                    // MARKER. calc_imex_zones sizes its grid from every Copy/Mirror tool — an
+                    // aggregated gantry's non-representatives still donate their column — while only
+                    // the representative contributes a cell. Track both sets, or the strips here come
+                    // out a different width than the ones painted on the plate and every marker
+                    // drifts from its ghost.
+                    std::vector<int> grid_tool_ids;
+                    if (mode_names_opt && active_tools_opt) {
+                        for (size_t i = 0; i < mode_names_opt->values.size(); ++i) {
+                            if (i < active_tools_opt->values.size() && mode_names_opt->values[i] == mode) {
+                                const std::string& entry = active_tools_opt->values[i];
+                                pri_tool = imex_primary_tool_for_mode(entry);
+                                // Aggregate per gantry via the same source of truth as PartPlate's
+                                // zone/ghost aggregation: in Span modes only one tool prints per
+                                // zone at a time, so a non-primary gantry collapses to one
+                                // representative marker. Non-Span gantries keep per-tool markers.
+                                const ImexGantryGrouping grouping =
+                                    group_imex_active_tools_by_gantry(entry, tools_per_gantry);
+                                auto add_tool = [&](int phys_idx, ImexRole role, bool aggregated) {
+                                    if (phys_idx < 0 || phys_idx == pri_tool) return;
+                                    if      (role == ImexRole::Mirror) sec_tool_states[phys_idx] = 3;
+                                    else if (role == ImexRole::Copy)   sec_tool_states[phys_idx] = 2;
+                                    else return; // Primary / Span carry no secondary marker
+                                    sec_tool_ids.push_back(phys_idx);
+                                    if (aggregated) sec_aggregated.insert(phys_idx);
+                                };
+                                // Out-of-grid tool indices (a stale mode string carried over from a
+                                // printer with more tools) are handled inconsistently by the code we
+                                // must agree with: calc_imex_zones drops them, calc_imex_ghosts keeps
+                                // them. No single policy matches both, so bound only what has to
+                                // match the ZONE grid — the sizing set — and leave pri_tool and the
+                                // markers exactly as they were. Clamping pri_tool instead is a trap:
+                                // the -1 sentinel truncates to gantry 0 in imex_mirror_axis_for and
+                                // flips the marker to the opposite mirror axis from the ghost.
+                                const int grid_slots = tools_per_gantry * gantry_count;
+                                for (const auto& grp : grouping.groups) {
+                                    // Grid sizing: every in-grid Copy/Mirror tool, aggregated or not —
+                                    // matches calc_imex_zones' ac_set/ar_set exactly.
+                                    for (const auto& [phys_idx, role] : grp.tools) {
+                                        if (phys_idx < 0 || phys_idx >= grid_slots) continue;
+                                        if (phys_idx == pri_tool) continue;
+                                        if (role == ImexRole::Copy || role == ImexRole::Mirror)
+                                            grid_tool_ids.push_back(phys_idx);
+                                    }
+                                    // Markers: an aggregated non-primary gantry shows only its rep.
+                                    if (grp.aggregate && grp.gantry_index != grouping.primary_gantry)
+                                        add_tool(grp.representative_phys, grp.representative_role, true);
+                                    else
+                                        for (const auto& [phys_idx, role] : grp.tools)
+                                            add_tool(phys_idx, role, false);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    int sec_count = (int)sec_tool_ids.size();
+
+                    if (sec_count > 0) {
+                        imex_active = true;
+
+                        // Lazy init secondary nozzle markers
+                        if ((int)m_sequential_view.m_imex_secondary_markers.size() != sec_count) {
+                            m_sequential_view.m_imex_secondary_markers.resize(sec_count);
+                            for (int i = 0; i < sec_count; ++i) {
+                                m_sequential_view.m_imex_secondary_markers[i].init(m_marker_filename);
+                                m_sequential_view.m_imex_secondary_markers[i].set_color(
+                                    s_carriage_colors[(i + 1) % s_carriage_colors.size()]);
+                            }
+                        }
+
+                        // Bed X and Y bounds — read from the current plate's shape, which is
+                        // in world/GL coordinates (same space as curr_vertex.position), and is
+                        // the exact same source used by PartPlate::calc_imex_zones().
+                        float bed_x_min, bed_x_max, bed_y_min, bed_y_max;
+                        {
+                            PartPlate* curr_plate = wxGetApp().plater()->get_partplate_list().get_curr_plate();
+                            const Pointfs& plate_shape = curr_plate ? curr_plate->get_shape() : Pointfs{};
+                            if (!plate_shape.empty()) {
+                                bed_x_min = (float)plate_shape[0].x();
+                                bed_x_max = bed_x_min;
+                                bed_y_min = (float)plate_shape[0].y();
+                                bed_y_max = bed_y_min;
+                                for (const auto& pt : plate_shape) {
+                                    bed_x_min = std::min(bed_x_min, (float)pt.x());
+                                    bed_x_max = std::max(bed_x_max, (float)pt.x());
+                                    bed_y_min = std::min(bed_y_min, (float)pt.y());
+                                    bed_y_max = std::max(bed_y_max, (float)pt.y());
+                                }
+                            } else {
+                                // Fallback: use toolpath bounding box extent
+                                bed_x_min = (float)m_paths_bounding_box.min.x();
+                                bed_x_max = (float)m_paths_bounding_box.max.x();
+                                bed_y_min = (float)m_paths_bounding_box.min.y();
+                                bed_y_max = (float)m_paths_bounding_box.max.y();
+                            }
+                        }
+
+                        // Apply the same flip logic as PartPlate::calc_imex_zones() so physical
+                        // grid positions match the bed zone visualization. Use option<>() not
+                        // opt<>(): enum options load from presets as ConfigOptionEnumGeneric, so
+                        // opt<>()'s dynamic_cast to ConfigOptionEnum<ImexToolLayout> returns null
+                        // and silently falls back to the FrontLeft default (flip_y wrong).
+                        auto* layout_opt = printer_cfg.option<ConfigOptionEnum<ImexToolLayout>>("imex_tool_layout");
+                        const ImexToolLayout layout = layout_opt ? layout_opt->value : ImexToolLayout::FrontLeft;
+                        const bool flip_x = (layout == ImexToolLayout::FrontRight || layout == ImexToolLayout::RearRight);
+                        const bool flip_y = (layout == ImexToolLayout::RearLeft   || layout == ImexToolLayout::RearRight);
+
+                        auto phys_col_of = [&](int tid) -> int {
+                            int raw = tid % tools_per_gantry;
+                            return flip_x ? (tools_per_gantry - 1 - raw) : raw;
+                        };
+                        auto phys_row_of = [&](int tid) -> int {
+                            int raw = tid / tools_per_gantry;
+                            return flip_y ? (gantry_count - 1 - raw) : raw;
+                        };
+
+                        // Build active col/row sets — mirrors PartPlate::calc_imex_zones() so
+                        // zone sizes and positions stay in sync with the bed visualization.
+                        const int   pri_phys_col = (pri_tool >= 0) ? phys_col_of(pri_tool) : 0;
+                        const int   pri_phys_row = (pri_tool >= 0) ? phys_row_of(pri_tool) : 0;
+
+                        // Grid sizing and cell placement answer different questions, and
+                        // calc_imex_zones answers them differently — match it on both counts or the
+                        // markers drift from the ghosts:
+                        //   sizing:    every Copy/Mirror tool donates its OWN column/row (ac_set is
+                        //              built from tool_to_phys, unpinned), so an aggregated gantry's
+                        //              non-representatives still widen the grid.
+                        //   placement: an aggregated cell is PINNED to the primary's column
+                        //              (copy_cells/mirror_cells insert {pri_col, r}), because the
+                        //              row-strip spans full X and has no column of its own.
+                        auto eff_col_of = [&](int tid) {
+                            return sec_aggregated.count(tid) ? pri_phys_col : phys_col_of(tid);
+                        };
+
+                        std::map<int,int> phys_col_to_zone_gv, phys_row_to_zone_gv;
+                        int n_active_cols_gv = 1, n_active_rows_gv = 1;
+                        {
+                            std::set<int> ac, ar;
+                            ac.insert(pri_phys_col); ar.insert(pri_phys_row);
+                            for (int tid : grid_tool_ids) {
+                                ac.insert(phys_col_of(tid));
+                                ar.insert(phys_row_of(tid));
+                            }
+                            // col_to_zone / row_to_zone: physical index → zone index (sorted)
+                            int k = 0;
+                            for (int c : ac) phys_col_to_zone_gv[c] = k++;
+                            k = 0;
+                            for (int r : ar) phys_row_to_zone_gv[r] = k++;
+                            n_active_cols_gv = (int)ac.size();
+                            n_active_rows_gv = (int)ar.size();
+                        }
+                        auto zone_col = [&](int pc) { auto it = phys_col_to_zone_gv.find(pc); return it != phys_col_to_zone_gv.end() ? it->second : 0; };
+                        auto zone_row = [&](int pr) { auto it = phys_row_to_zone_gv.find(pr); return it != phys_row_to_zone_gv.end() ? it->second : 0; };
+
+                        const Vec3f prim_pos         = libvgcode::convert(curr_vertex.position);
+                        const float strip_width      = (bed_x_max - bed_x_min) / (float)n_active_cols_gv;
+                        const float row_strip_height = (bed_y_max - bed_y_min) / (float)n_active_rows_gv;
+                        const int   pri_zone_col     = zone_col(pri_phys_col);
+                        const int   pri_zone_row     = zone_row(pri_phys_row);
+
+                        // Primary carriage box
+                        float pri_box_offset_x = (pri_zone_col == 0) ? 0.0f : -imex_box_wx;
+                        float pri_box_offset_y = -imex_box_wy;
+                        for (int i = 0; i < sec_count; ++i) {
+                            int sc = eff_col_of(sec_tool_ids[i]);
+                            int sr = phys_row_of(sec_tool_ids[i]);
+                            if      (sc > pri_phys_col) { pri_box_offset_x = 0.0f;         }
+                            else if (sc < pri_phys_col) { pri_box_offset_x = -imex_box_wx; }
+                            if      (sr > pri_phys_row) { pri_box_offset_y = 0.0f;         }
+                            else if (sr < pri_phys_row) { pri_box_offset_y = -imex_box_wy; }
+                        }
+                        carriage_box_draws.push_back({ prim_pos, s_carriage_colors[0], pri_box_offset_x, pri_box_offset_y });
+
+                        const float pri_zone_x = bed_x_min + (float)pri_zone_col * strip_width;
+                        const float pri_zone_y = bed_y_min + (float)pri_zone_row * row_strip_height;
+                        const float rel_x      = prim_pos.x() - pri_zone_x;
+                        const float rel_y      = prim_pos.y() - pri_zone_y;
+
+                        for (int i = 0; i < sec_count; ++i) {
+                            int sec_phys_col = eff_col_of(sec_tool_ids[i]);
+                            int sec_phys_row = phys_row_of(sec_tool_ids[i]);
+                            int sec_zc       = zone_col(sec_phys_col);
+                            int sec_zr       = zone_row(sec_phys_row);
+                            const int sec_state = sec_tool_states[sec_tool_ids[i]];
+
+                            // A carriage stays inside its own zone; a Mirror reflects its
+                            // zone-relative offset about that zone's centerline, on the axis of the
+                            // boundary it shares with primary — the same rule the ghosts use:
+                            //   Copy                  → tracks primary on both axes.
+                            //   Mirror, same gantry   → reflect X (zones sit side by side).
+                            //   Mirror, other gantry  → reflect Y (zones sit front-to-back); X
+                            //                           tracks primary, since the part off that
+                            //                           gantry is a Y-reflection of the tool
+                            //                           directly behind it.
+                            // The axis comes from the shared helper, so the markers can never drift
+                            // out of step with the plate ghosts.
+                            const bool is_mirror    = (sec_state == 3);
+                            const bool cross_gantry = imex_mirror_axis_for(pri_tool, sec_tool_ids[i],
+                                                                           tools_per_gantry) == ImexMirrorAxis::Y;
+                            const float sec_zone_x  = bed_x_min + (float)sec_zc * strip_width;
+                            const float sec_zone_y  = bed_y_min + (float)sec_zr * row_strip_height;
+
+                            const float sec_x = (is_mirror && !cross_gantry)
+                                                    ? sec_zone_x + (strip_width - rel_x)
+                                                    : sec_zone_x + rel_x;
+                            const float sec_y = (is_mirror && cross_gantry)
+                                                    ? sec_zone_y + (row_strip_height - rel_y)
+                                                    : sec_zone_y + rel_y;
+
+                            Vec3f sec_pos{ sec_x, sec_y, prim_pos.z() };
+                            m_sequential_view.m_imex_secondary_markers[i].set_world_position(sec_pos);
+                            m_sequential_view.m_imex_secondary_markers[i].set_z_offset(m_z_offset + 0.5f);
+                            // The box shows the side a toolhead could COLLIDE from, not merely which
+                            // way its body hangs. Tools sharing a gantry share an X rail and can
+                            // actually run into each other, and only in a same-gantry (X-axis) mirror
+                            // do they converge — so that is the one case where the secondary's box
+                            // flips to face the primary. Tools on different gantries cannot collide
+                            // in X at all, so a cross-gantry mirror keeps the primary's facing, the
+                            // same as a Copy. Do not "fix" this to follow carriage geometry: a box on
+                            // the far side would point away from the only tool it can hit.
+                            float sec_box_offset_x;
+                            if (is_mirror && !cross_gantry) {
+                                if      (sec_phys_col > pri_phys_col) sec_box_offset_x = -imex_box_wx;
+                                else if (sec_phys_col < pri_phys_col) sec_box_offset_x = 0.0f;
+                                else                                  sec_box_offset_x = pri_box_offset_x;
+                            } else {
+                                sec_box_offset_x = pri_box_offset_x;
+                            }
+                            // Y follows the same collision rule: face the gantry you could hit. A tool
+                            // on ANOTHER row faces the primary's row; a tool on the primary's OWN row
+                            // shares its gantry and can only hit the same other gantry, so it faces
+                            // wherever the primary faces. The old `else` hardcoded -imex_box_wy, which
+                            // happens to equal pri_box_offset_y on the rear-* layouts (primary's row
+                            // sits above the others, so the loop below settles on -imex_box_wy anyway)
+                            // — hence a no-op there. On the front-* layouts the primary flips to 0.0f
+                            // and the hardcoded value pointed the same-gantry secondary away from the
+                            // only tools it could run into.
+                            float sec_box_offset_y;
+                            if      (sec_phys_row > pri_phys_row) sec_box_offset_y = -imex_box_wy;
+                            else if (sec_phys_row < pri_phys_row) sec_box_offset_y = 0.0f;
+                            else                                  sec_box_offset_y = pri_box_offset_y;
+                            carriage_box_draws.push_back({
+                                sec_pos, s_carriage_colors[(i + 1) % s_carriage_colors.size()],
+                                sec_box_offset_x, sec_box_offset_y });
+                        }
+                    }
+                }
+            }
+        }
+        if (!imex_active)
+            m_sequential_view.m_imex_secondary_markers.clear();
+    }
+
     // BBS fixed buttom margin. m_moves_slider.pos_y
     m_sequential_view.render(!m_no_render_path, legend_height, &m_viewer, m_viewer.get_current_vertex().gcode_id, canvas_width, canvas_height - bottom_margin * m_scale, right_margin * m_scale, m_viewer.get_view_type());
+
+    // IDEX/IQEX: render toolhead footprint boxes for each active carriage.
+    // Each box is imex_nozzle_clearance_x × imex_nozzle_clearance_y, sitting above the nozzle tip.
+    // Hidden when the user toggles off "Show IDEX/IQEX Toolhead Boxes" in the View menu — gives
+    // an unobstructed view of the toolpaths during sequential playback. Default-on; the absence
+    // of an app_config entry is also treated as on.
+    const bool show_toolhead_boxes = wxGetApp().app_config->get("show_imex_toolhead_boxes") != "false";
+    if (show_toolhead_boxes && !carriage_box_draws.empty() && imex_box_wx > 0.0f && imex_box_wy > 0.0f) {
+        // Rebuild box mesh every frame — dimensions can change via config edit without a
+        // G-code reload, so dimension-based caching isn't safe.
+        // Mesh origin: nozzle at x=0, centered in Y, Z starts at nozzle tip level.
+        // Per-carriage box_offset_x shifts the mesh left or right so the nozzle lands
+        // at the correct (collision-side) edge.
+        {
+            const float box_h = std::max(imex_box_wx, imex_box_wy);
+            indexed_triangle_set its = its_make_cube((double)imex_box_wx, (double)imex_box_wy, (double)box_h);
+            // No vertex pre-shifting — box_offset_x/y in the per-carriage transform
+            // positions the nozzle at the correct collision-side edge.
+            m_imex_toolhead_box.reset();
+            m_imex_toolhead_box.init_from(its);
+        }
+
+        GLShaderProgram* shader = wxGetApp().get_shader("gouraud_light");
+        if (shader) {
+            glsafe(::glEnable(GL_BLEND));
+            glsafe(::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
+            shader->start_using();
+            shader->set_uniform("emission_factor", 0.0f);
+            const Camera& camera = wxGetApp().plater()->get_camera();
+            shader->set_uniform("projection_matrix", camera.get_projection_matrix());
+            const Transform3d& view_matrix = camera.get_view_matrix();
+            for (const auto& draw : carriage_box_draws) {
+                const Transform3d model_matrix = Geometry::translation_transform(
+                    (draw.pos + Vec3f(draw.box_offset_x, draw.box_offset_y, m_z_offset)).cast<double>());
+                shader->set_uniform("view_model_matrix", view_matrix * model_matrix);
+                const Matrix3d view_normal_matrix =
+                    view_matrix.matrix().block(0, 0, 3, 3) *
+                    model_matrix.matrix().block(0, 0, 3, 3).inverse().transpose();
+                shader->set_uniform("view_normal_matrix", view_normal_matrix);
+                m_imex_toolhead_box.set_color(draw.color);
+                m_imex_toolhead_box.render();
+            }
+            shader->stop_using();
+            glsafe(::glDisable(GL_BLEND));
+        }
+    }
 
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
     if (is_legend_shown()) {
@@ -2817,6 +3188,7 @@ void GCodeViewer::render_all_plates_stats(const std::vector<const GCodeProcessor
         char buf[64];
         ::sprintf(buf, "%.2f", total_cost_all_plates);
         imgui.text(buf);
+
     }
     ImGui::End();
     ImGui::PopStyleColor(6);

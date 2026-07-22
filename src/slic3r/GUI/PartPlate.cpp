@@ -1,9 +1,11 @@
 #include <cstddef>
 #include <algorithm>
+#include <map>
 #include <numeric>
 #include <vector>
 #include <string>
 #include <sstream>
+#include <set>
 #include <regex>
 #include "libslic3r/MultiNozzleUtils.hpp"
 #include <future>
@@ -24,6 +26,8 @@
 #include "libslic3r/Geometry.hpp"
 #include "libslic3r/Tesselate.hpp"
 #include "libslic3r/GCode/ThumbnailData.hpp"
+#include "libslic3r/IMEXHelpers.hpp"
+#include "libslic3r/Color.hpp"
 #include "libslic3r/Utils.hpp"
 
 #include "I18N.hpp"
@@ -380,6 +384,92 @@ std::vector<Vec2d> PartPlate::get_plate_wrapping_detection_area() const
     return std::vector<Vec2d>();
 }
 
+std::string PartPlate::get_imex_mode() const
+{
+    if (m_config.has("imex_parallel_mode")) {
+        auto* opt = m_config.option<ConfigOptionString>("imex_parallel_mode");
+        if (opt && !opt->value.empty())
+            return opt->value;
+    }
+    return kImexPrimaryMode;
+}
+
+void PartPlate::set_imex_mode(const std::string& mode)
+{
+    if (mode.empty() || mode == kImexPrimaryMode) {
+        m_config.erase("imex_parallel_mode");
+    } else {
+        m_config.set_key_value("imex_parallel_mode", new ConfigOptionString(mode));
+    }
+    update_slice_result_valid_state(false);
+    m_imex_zones_mode_cache = "\x01"; // force zone rebuild
+    m_imex_ghost_cache_key = "\x01";  // force ghost rebuild
+}
+
+void PartPlate::reset_imex_mode()
+{
+    m_config.erase("imex_parallel_mode");
+    update_slice_result_valid_state(false);
+    m_imex_zones_mode_cache = "\x01";
+    m_imex_ghost_cache_key  = "\x01";
+}
+
+std::map<int,int> PartPlate::get_imex_head_filament_map() const
+{
+    if (!m_config.has("imex_head_filament_map"))
+        return {};
+    auto* opt = m_config.option<ConfigOptionString>("imex_head_filament_map");
+    if (!opt) return {};
+    return parse_imex_head_filament_map(opt->value);
+}
+
+void PartPlate::set_imex_head_filament_map(const std::map<int,int>& m)
+{
+    if (m.empty()) {
+        m_config.erase("imex_head_filament_map");
+    } else {
+        std::ostringstream os;
+        bool first = true;
+        for (const auto& [phys, slot] : m) {
+            if (!first) os << ',';
+            os << phys << ':' << slot;
+            first = false;
+        }
+        m_config.set_key_value("imex_head_filament_map", new ConfigOptionString(os.str()));
+    }
+    update_slice_result_valid_state(false);
+    m_imex_ghost_cache_key = "\x01"; // force ghost rebuild
+}
+
+void PartPlate::reset_imex_head_filament_map()
+{
+    m_config.erase("imex_head_filament_map");
+    update_slice_result_valid_state(false);
+    m_imex_ghost_cache_key = "\x01";
+}
+
+ColorRGBA PartPlate::get_imex_head_filament_color(int physical_head) const
+{
+    auto* pb = wxGetApp().preset_bundle;
+    if (!pb)
+        return GLVolume::UNPRINTABLE_COLOR;
+
+    const ConfigOptionInts pem = effective_physical_extruder_map(*pb);
+    const auto plate_map = get_imex_head_filament_map();
+    const int logical = resolve_filament_for_head(plate_map, pem, physical_head);
+    if (logical < 0)
+        return GLVolume::UNPRINTABLE_COLOR;
+
+    auto* colours = pb->project_config.option<ConfigOptionStrings>("filament_colour");
+    if (!colours || logical >= (int)colours->values.size())
+        return GLVolume::UNPRINTABLE_COLOR;
+
+    ColorRGBA rgba;
+    if (!decode_color(colours->values[logical], rgba))
+        return GLVolume::UNPRINTABLE_COLOR;
+    return rgba;
+}
+
 void PartPlate::set_spiral_vase_mode(bool spiral_mode, bool as_global)
 {
 	std::string key = "spiral_mode";
@@ -466,6 +556,948 @@ void PartPlate::calc_exclude_triangles(const ExPolygon &poly)
 
     if (!init_model_from_poly(m_exclude_triangles, poly, GROUND_Z))
 		BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ":Unable to create exclude triangles\n";
+}
+
+// Forward declaration (defined later in this file)
+static bool init_model_from_lines(GLModel &model, const Lines &lines, float z);
+
+void PartPlate::calc_imex_zones()
+{
+    m_imex_copy_zones.clear();
+    m_imex_mirror_zones.clear();
+    // Clear blocking vectors at the top so early returns don't leave stale data.
+    m_imex_secondary_zone_boxes.clear();
+    m_imex_collision_zones.clear();
+    m_imex_collision_overlay.clear();
+    m_imex_margin_overlay.clear();
+    m_imex_primary_zone_box = std::nullopt;
+    m_imex_head_zone_centers.clear();
+    m_imex_primary_head = -1;
+
+    if (!wxGetApp().preset_bundle)
+        return;
+
+    const DynamicPrintConfig& printer_cfg = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+    auto* is_imex_opt = printer_cfg.option<ConfigOptionBool>("is_imex");
+    if (!is_imex_opt || !is_imex_opt->value)
+        return;
+
+    // Per-plate mode takes priority over the process preset.
+    std::string active_mode = get_imex_mode();
+    if (active_mode == kImexPrimaryMode) {
+        const DynamicPrintConfig& process_cfg = wxGetApp().preset_bundle->prints.get_edited_preset().config;
+        auto* mode_opt = process_cfg.option<ConfigOptionString>("imex_parallel_mode");
+        if (mode_opt && !mode_opt->value.empty())
+            active_mode = mode_opt->value;
+    }
+    if (active_mode == kImexPrimaryMode || active_mode.empty())
+        return;
+
+    // Grid dimensions and tool layout from printer config
+    auto* gantry_opt  = printer_cfg.option<ConfigOptionInt>("imex_gantry_count");
+    auto* tpg_opt     = printer_cfg.option<ConfigOptionInt>("imex_tools_per_gantry");
+    auto* layout_opt  = printer_cfg.option<ConfigOptionEnum<ImexToolLayout>>("imex_tool_layout");
+
+    int n_cols  = tpg_opt    ? std::max(1, tpg_opt->value)    : 2;
+    int n_rows  = gantry_opt ? std::max(1, gantry_opt->value) : 1;
+
+    // Which corner is T0? flip_x: col 0 is right(max-X); flip_y: row 0 is rear(max-Y)
+    const ImexToolLayout layout = layout_opt ? layout_opt->value : ImexToolLayout::FrontLeft;
+    bool flip_x = (layout == ImexToolLayout::FrontRight || layout == ImexToolLayout::RearRight);
+    bool flip_y = (layout == ImexToolLayout::RearLeft   || layout == ImexToolLayout::RearRight);
+
+    // Convert tool index to physical (col=X-index, row=Y-index), col/row 0 = min-X/min-Y
+    auto tool_to_phys = [&](int idx) -> std::pair<int,int> {
+        int raw_col = idx % n_cols, raw_row = idx / n_cols;
+        return { flip_x ? (n_cols - 1 - raw_col) : raw_col,
+                 flip_y ? (n_rows - 1 - raw_row) : raw_row };
+    };
+
+    int pri_col = 0, pri_row = 0;
+
+    if (n_cols == 1 && n_rows == 1)
+        return; // nothing to dim with a single zone
+
+    // Look up secondary tool indices (active in mode, but NOT the primary tool)
+    auto* names_opt  = printer_cfg.option<ConfigOptionStrings>("imex_mode_names");
+    auto* tools_opt  = printer_cfg.option<ConfigOptionStrings>("imex_mode_active_tools");
+    std::string active_tools_str;
+    if (names_opt && tools_opt) {
+        for (size_t i = 0; i < names_opt->values.size(); ++i) {
+            if (names_opt->values[i] == active_mode && i < tools_opt->values.size()) {
+                active_tools_str = tools_opt->values[i];
+                break;
+            }
+        }
+    }
+
+    // Parse "phys_idx:P/C/M" format → map<phys_idx, state>  (1=Primary, 2=Copy, 3=Mirror).
+    // imex_primary_tool_for_mode handles the Primary slot (bare legacy token → Primary);
+    // parse_imex_active_tools fills in the Copy/Mirror secondaries. Mode strings use
+    // physical T-indices directly; filament routing is separate (imex_head_filament_map).
+    std::map<int,int> tool_states;
+    {
+        const int primary = imex_primary_tool_for_mode(active_tools_str);
+        if (primary >= 0 && primary < n_rows * n_cols)
+            tool_states[primary] = 1;
+        for (const auto& [phys_idx, role] : parse_imex_active_tools(active_tools_str)) {
+            if (phys_idx < 0 || phys_idx >= n_rows * n_cols) continue;
+            if (phys_idx == primary) continue;
+            if      (role == ImexRole::Mirror) tool_states[phys_idx] = 3;
+            else if (role == ImexRole::Copy)   tool_states[phys_idx] = 2;
+            // Extra ImexRole::Primary entries beyond the first are ignored.
+        }
+    }
+
+    // If the mode name was found but has no tools (e.g. stale process-preset mode on a new
+    // printer that has no modes defined yet), there is nothing to compute.
+    if (tool_states.empty())
+        return;
+
+    // Identify the Primary tool from the mode definition
+    for (auto& [idx, state] : tool_states) {
+        if (state == 1) { auto [c, r] = tool_to_phys(idx); pri_col = c; pri_row = r;
+            m_imex_primary_head = idx; break; }
+    }
+
+    // Per-gantry grouping drives Span-based aggregation. When the mode declares a
+    // Span partner on primary's gantry, non-primary gantries with multiple same-role
+    // tools collapse to one cell each (placed at primary's column so has_col_sep
+    // stays false and make_boxes expands the cell into a full-X row-strip).
+    // Mixed-role / single-tool / no-Span configurations keep per-tool cells.
+    const ImexGantryGrouping grouping =
+        group_imex_active_tools_by_gantry(active_tools_str, n_cols);
+    std::map<int, const ImexGantryGroup*> group_by_gantry;
+    for (const auto& grp : grouping.groups)
+        group_by_gantry[grp.gantry_index] = &grp;
+
+    // Separate copy and mirror secondary cells using physical coordinates
+    std::set<std::pair<int,int>> copy_cells, mirror_cells;
+    for (auto& [idx, state] : tool_states) {
+        if (state == 1) continue;  // primary handled separately
+
+        const int phys_gantry = idx / n_cols;
+        auto git = group_by_gantry.find(phys_gantry);
+        const ImexGantryGroup* grp = (git == group_by_gantry.end()) ? nullptr : git->second;
+
+        if (grp && grp->aggregate) {
+            // Only the representative contributes a cell; non-reps are folded into
+            // the same row-strip and skipped entirely.
+            if (idx != grp->representative_phys) continue;
+            auto [rep_c, r] = tool_to_phys(idx);
+            (void)rep_c;  // intentionally discarded — aggregated cell pins to pri_col
+            if      (state == 2) copy_cells.insert({pri_col, r});
+            else if (state == 3) mirror_cells.insert({pri_col, r});
+        } else {
+            auto [c, r] = tool_to_phys(idx);
+            if      (state == 2) copy_cells.insert({c, r});
+            else if (state == 3) mirror_cells.insert({c, r});
+        }
+    }
+
+    // All active secondary cells combined (for separation axis computation)
+    std::set<std::pair<int,int>> all_secondary;
+    for (auto& p : copy_cells)   all_secondary.insert(p);
+    for (auto& p : mirror_cells) all_secondary.insert(p);
+
+    auto bed_ext = get_extents(m_shape);
+    double x_min = bed_ext.min(0), x_max = bed_ext.max(0);
+    double y_min = bed_ext.min(1), y_max = bed_ext.max(1);
+
+    // Zone sizing is based on ACTIVE tool count per axis, not total grid dimensions.
+    // Inactive tools (absent from tool_states) donate their bed share to active neighbors.
+    // Sorted active col/row lists map physical index k → zone index k.
+    std::vector<int> active_cols_v, active_rows_v;
+    {
+        std::set<int> ac_set, ar_set;
+        for (auto& [idx, state] : tool_states) {
+            auto [c, r] = tool_to_phys(idx);
+            ac_set.insert(c); ar_set.insert(r);
+        }
+        active_cols_v.assign(ac_set.begin(), ac_set.end()); // sorted ascending
+        active_rows_v.assign(ar_set.begin(), ar_set.end());
+    }
+    int n_active_cols = std::max(1, (int)active_cols_v.size());
+    int n_active_rows = std::max(1, (int)active_rows_v.size());
+
+    std::map<int,int> col_to_zone, row_to_zone;
+    for (int k = 0; k < n_active_cols; ++k) col_to_zone[active_cols_v[k]] = k;
+    for (int k = 0; k < n_active_rows; ++k) row_to_zone[active_rows_v[k]] = k;
+
+    double zone_w = (x_max - x_min) / n_active_cols;
+    double zone_h = (y_max - y_min) / n_active_rows;
+
+    // Zone index of the primary tool
+    int pri_col_k = col_to_zone.count(pri_col) ? col_to_zone[pri_col] : 0;
+    int pri_row_k = row_to_zone.count(pri_row) ? row_to_zone[pri_row] : 0;
+
+    // Zone center per physical head — ghost placement consumes this so that
+    // ghosts land in their own secondary zone instead of stacking on primary.
+    // Every active tool (including primary) gets an entry; ghost offset math is
+    // simply center[head] - center[primary].
+    for (auto& [idx, state] : tool_states) {
+        auto [c, r] = tool_to_phys(idx);
+        int ck = col_to_zone.count(c) ? col_to_zone.at(c) : 0;
+        int rk = row_to_zone.count(r) ? row_to_zone.at(r) : 0;
+        m_imex_head_zone_centers[idx] = Vec2d(
+            x_min + (ck + 0.5) * zone_w,
+            y_min + (rk + 0.5) * zone_h);
+    }
+
+    // Separation axes: row-sep = secondaries on a different gantry, col-sep = different column
+    bool has_row_sep = false, has_col_sep = false;
+    for (const auto& [sc, sr] : all_secondary) {
+        if (sr != pri_row) has_row_sep = true;
+        if (sc != pri_col) has_col_sep = true;
+    }
+
+    // Primary zone extent (the clear printable area):
+    //   row-sep only → full bed width × primary row's Y band
+    //   col-sep only → primary col's X band × full bed height
+    //   both         → primary quadrant
+    auto in_primary_zone = [&](int col, int row) {
+        bool row_ok = !has_row_sep || (row == pri_row);
+        bool col_ok = !has_col_sep || (col == pri_col);
+        return row_ok && col_ok;
+    };
+
+    ExPolygon bed_poly;
+    generate_print_polygon(bed_poly);
+
+    // Build a clipped filled GLModel for an expanded zone rect and push into a vector.
+    auto push_zone_fill = [&](std::vector<GLModel>& vec, double cx0, double cx1, double cy0, double cy1) {
+        ExPolygon cell;
+        cell.contour.append({ scale_(cx0), scale_(cy0) });
+        cell.contour.append({ scale_(cx1), scale_(cy0) });
+        cell.contour.append({ scale_(cx1), scale_(cy1) });
+        cell.contour.append({ scale_(cx0), scale_(cy1) });
+        ExPolygons clipped = intersection_ex({ cell }, { bed_poly });
+        if (!clipped.empty()) {
+            GLModel m;
+            if (init_model_from_poly(m, clipped.front(), GROUND_Z))
+                vec.push_back(std::move(m));
+        }
+    };
+
+    // Build expanded zone rects for a set of cells.
+    // When secondaries share only a row difference (same column as primary) → expand to full X width.
+    // When secondaries share only a column difference → expand to full Y height.
+    // When both axes differ → per-quadrant.
+    struct BoxRect { double x0, x1, y0, y1; };
+    auto make_boxes = [&](const std::set<std::pair<int,int>>& cells) -> std::vector<BoxRect> {
+        std::vector<BoxRect> boxes;
+        if (cells.empty()) return boxes;
+        auto ck = [&](int c) { return col_to_zone.count(c) ? col_to_zone.at(c) : 0; };
+        auto rk = [&](int r) { return row_to_zone.count(r) ? row_to_zone.at(r) : 0; };
+        if (has_row_sep && !has_col_sep) {
+            std::set<int> rows; for (auto& [c,r] : cells) rows.insert(r);
+            for (int sr : rows) {
+                int k = rk(sr);
+                boxes.push_back({x_min, x_max, y_min + k*zone_h, y_min + (k+1)*zone_h});
+            }
+        } else if (has_col_sep && !has_row_sep) {
+            std::set<int> cols; for (auto& [c,r] : cells) cols.insert(c);
+            for (int sc : cols) {
+                int k = ck(sc);
+                boxes.push_back({x_min + k*zone_w, x_min + (k+1)*zone_w, y_min, y_max});
+            }
+        } else {
+            for (auto& [sc,sr] : cells) {
+                int ck_ = ck(sc), rk_ = rk(sr);
+                boxes.push_back({x_min + ck_*zone_w, x_min + (ck_+1)*zone_w,
+                                 y_min + rk_*zone_h,  y_min + (rk_+1)*zone_h});
+            }
+        }
+        return boxes;
+    };
+
+    // Build fills for copy and mirror zones using expanded boxes (inactive cells not rendered).
+    auto push_expanded_fills = [&](std::vector<GLModel>& vec, const std::set<std::pair<int,int>>& cells) {
+        for (const auto& b : make_boxes(cells))
+            push_zone_fill(vec, b.x0, b.x1, b.y0, b.y1);
+    };
+    push_expanded_fills(m_imex_copy_zones,   copy_cells);
+    push_expanded_fills(m_imex_mirror_zones, mirror_cells);
+
+
+    // --- Secondary zone blocking ---
+    // Collect the expanded bounding boxes for all secondary (copy+mirror) zones.
+    // check_outside() uses these to prevent objects being placed outside the primary zone.
+    for (const auto& b : make_boxes(copy_cells))
+        m_imex_secondary_zone_boxes.push_back(
+            BoundingBoxf3(Vec3d(b.x0, b.y0, -1.0), Vec3d(b.x1, b.y1, 1e4)));
+    for (const auto& b : make_boxes(mirror_cells))
+        m_imex_secondary_zone_boxes.push_back(
+            BoundingBoxf3(Vec3d(b.x0, b.y0, -1.0), Vec3d(b.x1, b.y1, 1e4)));
+
+    // --- Carriage collision danger strips ---
+    // Only add strips at boundaries of the PRIMARY zone — objects are only placed in the
+    // primary zone, so secondary-to-secondary boundaries have no relevance.
+    //
+    // Strip width is the literal nozzle clearance value on the primary side only:
+    //   right X boundary: [bnd_x - nozzle_clearance_x, bnd_x]
+    //   left  X boundary: [bnd_x, bnd_x + nozzle_clearance_x]
+    //   top   Y boundary: [bnd_y - nozzle_clearance_y, bnd_y]
+    //   bottom Y boundary:[bnd_y, bnd_y + nozzle_clearance_y]
+    //
+    // Strip length matches the primary zone extent (same expansion logic as make_boxes):
+    //   !has_row_sep → full bed height;  has_row_sep → primary row only
+    //   !has_col_sep → full bed width;   has_col_sep → primary column only
+
+    auto* cw_opt  = printer_cfg.option<ConfigOptionFloat>("imex_nozzle_clearance_x");
+    auto* ch_opt  = printer_cfg.option<ConfigOptionFloat>("imex_nozzle_clearance_y");
+    auto* mgn_opt = printer_cfg.option<ConfigOptionFloat>("imex_carriage_margin");
+    double carriage_w = cw_opt  ? cw_opt->value  : 0.0;
+    double carriage_h = ch_opt  ? ch_opt->value  : 0.0;
+    double margin     = mgn_opt ? mgn_opt->value : 0.0;
+
+    // Helper: build a filled GLModel polygon and push into margin overlay (advisory, non-blocking)
+    auto add_margin_fill = [&](double sx0, double sx1, double sy0, double sy1) {
+        ExPolygon cell;
+        cell.contour.append({ scale_(sx0), scale_(sy0) });
+        cell.contour.append({ scale_(sx1), scale_(sy0) });
+        cell.contour.append({ scale_(sx1), scale_(sy1) });
+        cell.contour.append({ scale_(sx0), scale_(sy1) });
+        ExPolygons clipped = intersection_ex({ cell }, { bed_poly });
+        if (!clipped.empty()) {
+            GLModel m;
+            if (init_model_from_poly(m, clipped.front(), GROUND_Z))
+                m_imex_margin_overlay.push_back(std::move(m));
+        }
+    };
+
+    // Primary zone extent — uses zone indices so inactive tools don't shrink the zone
+    double pz_x0 = has_col_sep ? x_min + pri_col_k       * zone_w : x_min;
+    double pz_x1 = has_col_sep ? x_min + (pri_col_k + 1) * zone_w : x_max;
+    double pz_y0 = has_row_sep ? y_min + pri_row_k        * zone_h : y_min;
+    double pz_y1 = has_row_sep ? y_min + (pri_row_k + 1)  * zone_h : y_max;
+    m_imex_primary_zone_box = BoundingBoxf(Vec2d(pz_x0, pz_y0), Vec2d(pz_x1, pz_y1));
+
+    // Helper: build a BoundingBoxf3 strip, clip to bed, add to members
+    auto add_strip = [&](double sx0, double sx1, double sy0, double sy1) {
+        BoundingBoxf3 box;
+        box.min = Vec3d(sx0, sy0, -1.0);
+        box.max = Vec3d(sx1, sy1,  1e4);
+        m_imex_collision_zones.push_back(box);
+
+        ExPolygon cell;
+        cell.contour.append({ scale_(sx0), scale_(sy0) });
+        cell.contour.append({ scale_(sx1), scale_(sy0) });
+        cell.contour.append({ scale_(sx1), scale_(sy1) });
+        cell.contour.append({ scale_(sx0), scale_(sy1) });
+        ExPolygons clipped = intersection_ex({ cell }, { bed_poly });
+        if (!clipped.empty()) {
+            GLModel m;
+            if (init_model_from_poly(m, clipped.front(), GROUND_Z))
+                m_imex_collision_overlay.push_back(std::move(m));
+        }
+    };
+
+    // Determine which directions have mirror secondaries adjacent to the primary.
+    // Only mirror tools can cause carriage collisions — they move toward each other.
+    // Copy tools always move in the same direction, so no collision strip is needed.
+    //
+    // Both axes require zone-adjacent AND same row/column on the OTHER axis: a mirror
+    // diagonally offset from primary (different row AND different column) can't collide
+    // with primary's carriage on either axis since the gantries don't overlap there.
+    // Without these checks, paired-gantry mc-mirror (`0:P,1:S,2:M,3:M`) would draw a
+    // spurious right-edge strip from T3 even though T3 lives on the other gantry's row.
+    bool has_right_sec = false, has_left_sec  = false;
+    bool has_top_sec   = false, has_bottom_sec = false;
+    for (auto& [idx, state] : tool_states) {
+        if (state != 3) continue; // only mirror tools (state==3) require collision strips
+        auto [c, r] = tool_to_phys(idx);
+        int zc = col_to_zone.count(c) ? col_to_zone.at(c) : -1;
+        int zr = row_to_zone.count(r) ? row_to_zone.at(r) : -1;
+        // X-boundary strips: mirror zone-adjacent in X, same physical row as primary.
+        if (zr == pri_row_k && zc == pri_col_k + 1) has_right_sec = true;
+        if (zr == pri_row_k && zc == pri_col_k - 1) has_left_sec  = true;
+        // Y-boundary strips: mirror zone-adjacent in Y, same physical column as primary.
+        if (zr == pri_row_k + 1 && c == pri_col) has_top_sec    = true;
+        if (zr == pri_row_k - 1 && c == pri_col) has_bottom_sec = true;
+    }
+
+    // X-axis boundaries (vertical strips, width = nozzle_clearance_x on primary side)
+    if (carriage_w > 0.0) {
+        if (has_right_sec) {
+            double bnd_x = x_min + (pri_col_k + 1) * zone_w;
+            double strip_inner = bnd_x - carriage_w;
+            add_strip(strip_inner, bnd_x, pz_y0, pz_y1);
+            if (margin > 0.0)
+                add_margin_fill(strip_inner - margin, strip_inner, pz_y0, pz_y1);
+        }
+        if (has_left_sec) {
+            double bnd_x = x_min + pri_col_k * zone_w;
+            double strip_inner = bnd_x + carriage_w;
+            add_strip(bnd_x, strip_inner, pz_y0, pz_y1);
+            if (margin > 0.0)
+                add_margin_fill(strip_inner, strip_inner + margin, pz_y0, pz_y1);
+        }
+    }
+
+    // Y-axis boundaries (horizontal strips, width = nozzle_clearance_y on primary side)
+    if (carriage_h > 0.0) {
+        if (has_top_sec) {
+            double bnd_y = y_min + (pri_row_k + 1) * zone_h;
+            double strip_inner = bnd_y - carriage_h;
+            add_strip(pz_x0, pz_x1, strip_inner, bnd_y);
+            if (margin > 0.0)
+                add_margin_fill(pz_x0, pz_x1, strip_inner - margin, strip_inner);
+        }
+        if (has_bottom_sec) {
+            double bnd_y = y_min + pri_row_k * zone_h;
+            double strip_inner = bnd_y + carriage_h;
+            add_strip(pz_x0, pz_x1, bnd_y, strip_inner);
+            if (margin > 0.0)
+                add_margin_fill(pz_x0, pz_x1, strip_inner, strip_inner + margin);
+        }
+    }
+}
+
+// Build a cache key from the current IDEX/IQEX config options, or "" if IDEX/IQEX is off.
+// Reads per-plate mode from m_config first, falling back to the process preset.
+//
+// Inputs that contribute to the key (any change must invalidate the IMEX zone cache):
+//   - active_mode (per-plate or process-preset fallback)
+//   - imex_tools_per_gantry, imex_gantry_count                  (grid shape)
+//   - imex_nozzle_clearance_x, imex_nozzle_clearance_y          (zone widths / collision strips)
+//   - imex_carriage_margin                                       (zone shrink)
+//
+// IMPORTANT: if you add a printer config option that affects zone geometry, ghost transforms,
+// or collision strips, it MUST be incorporated here — otherwise ghost meshes and zone overlays
+// will go stale silently after a config change. Float values are scaled by 10 before integer
+// cast so 0.1 mm steps invalidate the cache; if you add a float option needing finer precision,
+// adjust the scale.
+std::string PartPlate::build_imex_cache_key() const
+{
+    // CLI / headless slice: no GUI_App is initialized, so `wxGetApp()` returns
+    // memory that segfaults on member access. `m_plater` is set only by the GUI
+    // construction path; treat its absence as "no IMEX state to compute" and
+    // return an empty key. Same guard pattern used by calc_imex_ghosts.
+    if (!m_plater || !wxGetApp().preset_bundle)
+        return "";
+    const DynamicPrintConfig& printer_cfg = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+    auto* is_imex_opt = printer_cfg.option<ConfigOptionBool>("is_imex");
+    if (!is_imex_opt || !is_imex_opt->value)
+        return "";
+    // Per-plate mode takes priority over process preset.
+    std::string active_mode = get_imex_mode();
+    if (active_mode == kImexPrimaryMode) {
+        const DynamicPrintConfig& process_cfg = wxGetApp().preset_bundle->prints.get_edited_preset().config;
+        auto* mode_opt = process_cfg.option<ConfigOptionString>("imex_parallel_mode");
+        if (mode_opt && !mode_opt->value.empty())
+            active_mode = mode_opt->value;
+    }
+    auto* n_col_opt = printer_cfg.option<ConfigOptionInt>("imex_tools_per_gantry");
+    auto* n_row_opt = printer_cfg.option<ConfigOptionInt>("imex_gantry_count");
+    auto* cw_opt    = printer_cfg.option<ConfigOptionFloat>("imex_nozzle_clearance_x");
+    auto* ch_opt    = printer_cfg.option<ConfigOptionFloat>("imex_nozzle_clearance_y");
+    auto* mgn_opt   = printer_cfg.option<ConfigOptionFloat>("imex_carriage_margin");
+    return active_mode
+         + "|" + std::to_string(n_col_opt ? n_col_opt->value : 2)
+         + "x" + std::to_string(n_row_opt ? n_row_opt->value : 1)
+         + "|cw" + std::to_string(cw_opt ? (int)(cw_opt->value * 10) : 0)
+         + "|ch" + std::to_string(ch_opt ? (int)(ch_opt->value * 10) : 0)
+         + "|mg" + std::to_string(mgn_opt ? (int)(mgn_opt->value * 10) : 0);
+}
+
+// Reposition the IMEX mode icon without requiring a full set_shape() rebuild.
+// Called when is_imex is toggled on a printer whose bed shape matches the current plate,
+// which would otherwise cause set_shape() to short-circuit before reaching icon calc.
+void PartPlate::refresh_imex_icon()
+{
+    if (!m_plater) return;
+    PresetBundle* preset = wxGetApp().preset_bundle;
+    if (!preset) return;
+    bool dual_bbl = preset->is_bbl_vendor() && preset->get_printer_extruder_count() == 2;
+    auto* is_imex_opt = preset->printers.get_edited_preset().config.option<ConfigOptionBool>("is_imex");
+    if (is_imex_opt && is_imex_opt->value) {
+        int imex_slot = dual_bbl ? 7 : 6;
+        calc_vertex_for_icons(imex_slot, m_imex_mode_icon);
+        calc_vertex_for_imex_warn_badge(imex_slot, m_imex_warn_icon);
+    }
+}
+
+// Ensure zone geometry (secondary boxes, collision strips, visual meshes) is up to date.
+// Called before any collision check AND before rendering so both paths share the same data.
+void PartPlate::ensure_imex_zones()
+{
+    // CLI / headless slice: no GUI_App, no plater, no IMEX state to track. Bail out
+    // before touching `wxGetApp()` (which segfaults without a GUI_App) — placement
+    // checks reach this from the headless 3MF-load path through `check_outside`.
+    if (!m_plater) return;
+    std::string cache_key = build_imex_cache_key();
+    if (cache_key != m_imex_zones_mode_cache) {
+        m_imex_zones_mode_cache = cache_key;
+        calc_imex_zones();
+    }
+}
+
+std::string PartPlate::build_imex_ghost_cache_key() const
+{
+    // Ghost shape depends on: mode topology (same inputs as zone key) + pem +
+    // set of objects on plate + each primary instance's transform.
+    std::string k = build_imex_cache_key();
+    if (k.empty()) return "";  // ghost-off when zones-off
+
+    if (auto* pb = wxGetApp().preset_bundle) {
+        // Keyed on the effective pem (project → printer → pei-derived) so a printer
+        // swap that only changes printer_extruder_id still invalidates the ghost cache.
+        const ConfigOptionInts pem = effective_physical_extruder_map(*pb);
+        k += "|pem";
+        for (int v : pem.values) { k += ':'; k += std::to_string(v); }
+    }
+    k += "|obj";
+    for (const auto& oi : obj_to_instance_set)
+        k += std::to_string(oi.first) + "." + std::to_string(oi.second) + ",";
+    for (const auto& kv : get_imex_head_filament_map())
+        k += "|m" + std::to_string(kv.first) + "=" + std::to_string(kv.second);
+    return k;
+}
+
+void PartPlate::ensure_imex_ghosts()
+{
+    std::string key = build_imex_ghost_cache_key();
+    if (key != m_imex_ghost_cache_key) {
+        m_imex_ghost_cache_key = key;
+        calc_imex_ghosts();
+    }
+}
+
+bool PartPlate::resolve_active_mode_tools(std::string& out_tools_str, int& out_primary_phys) const
+{
+    if (!wxGetApp().preset_bundle) return false;
+    const DynamicPrintConfig& printer_cfg = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+    auto* is_imex_opt = printer_cfg.option<ConfigOptionBool>("is_imex");
+    if (!is_imex_opt || !is_imex_opt->value) return false;
+
+    std::string active_mode = get_imex_mode();
+    if (active_mode == kImexPrimaryMode || active_mode.empty()) {
+        const DynamicPrintConfig& proc_cfg = wxGetApp().preset_bundle->prints.get_edited_preset().config;
+        if (auto* mo = proc_cfg.option<ConfigOptionString>("imex_parallel_mode"))
+            active_mode = mo->value;
+    }
+    if (active_mode.empty() || active_mode == kImexPrimaryMode) return false;
+
+    auto* names = printer_cfg.option<ConfigOptionStrings>("imex_mode_names");
+    auto* tools = printer_cfg.option<ConfigOptionStrings>("imex_mode_active_tools");
+    if (!names || !tools) return false;
+    auto it = std::find(names->values.begin(), names->values.end(), active_mode);
+    if (it == names->values.end()) return false;
+    const size_t mode_idx = it - names->values.begin();
+    if (mode_idx >= tools->values.size()) return false;
+
+    const int primary_phys = imex_primary_tool_for_mode(tools->values[mode_idx]);
+    if (primary_phys < 0) return false;
+
+    out_tools_str    = tools->values[mode_idx];
+    out_primary_phys = primary_phys;
+    return true;
+}
+
+void PartPlate::calc_imex_ghosts()
+{
+    m_imex_ghost_volumes.clear();
+    if (!m_plater || !m_model) return;
+    if (obj_to_instance_set.empty()) return;
+
+    std::string active_tools_str;
+    int primary_phys = -1;
+    if (!resolve_active_mode_tools(active_tools_str, primary_phys)) return;
+
+    // IMEX firmware-managed zones: the slicer emits a centered single-half slice and the
+    // firmware fans copies/mirrors out from there — placement is not slicer-authoritative.
+    // Rendering secondary-tool ghosts via imex_head_transform (which assumes slicer-managed
+    // placement at primary_zone_center + gantry_offset) would draw them at positions the
+    // firmware doesn't honor (e.g. off-bed once the centered slice is in play). Suppress
+    // ghost generation entirely so we don't lie about something the slicer doesn't own.
+    if (auto* fw_opt = wxGetApp().preset_bundle->printers.get_edited_preset()
+                          .config.option<ConfigOptionBool>("imex_firmware_managed_zones");
+        fw_opt && fw_opt->value)
+        return;
+
+    // Zone centers are the basis for ghost placement; make sure they exist before
+    // we read them. render_imex_zones already ensures this, but ghost rebuild can
+    // also be driven from mode/preset invalidation paths that don't touch zones.
+    ensure_imex_zones();
+
+    const auto heads = parse_imex_active_tools(active_tools_str);
+
+    // When primary's gantry has a Span tool, paired-gantry aggregation means each
+    // non-primary gantry is represented by a single ghost — its column-paired rep —
+    // so non-rep tools on aggregated gantries are skipped. This single source of
+    // pairing truth keeps ghost emission and zone aggregation in lockstep.
+    int tpg = 1;
+    if (auto* tpg_opt = wxGetApp().preset_bundle->printers.get_edited_preset()
+                            .config.option<ConfigOptionInt>("imex_tools_per_gantry"))
+        tpg = std::max(1, tpg_opt->value);
+    const ImexGantryGrouping grouping =
+        group_imex_active_tools_by_gantry(active_tools_str, tpg);
+    auto is_aggregated = [&](int phys) -> bool {
+        const int g = phys / tpg;
+        for (const auto& grp : grouping.groups)
+            if (grp.gantry_index == g) return grp.aggregate;
+        return false;
+    };
+    auto skip_for_aggregation = [&](int phys) -> bool {
+        const int g = phys / tpg;
+        for (const auto& grp : grouping.groups) {
+            if (grp.gantry_index != g) continue;
+            return grp.aggregate && phys != grp.representative_phys;
+        }
+        return false;
+    };
+
+    auto mirror_axis_for = [&](int phys) {
+        return imex_mirror_axis_for(primary_phys, phys, tpg);
+    };
+
+    // Zone centers are the source of truth for ghost placement: they come from the
+    // same grid math that paints the colored secondary zones, so a ghost always lands
+    // in its own tool's zone. extruder_offset is physical-nozzle data and is left at
+    // zero on most IMEX presets — sourcing offsets from it stacks every ghost on top
+    // of the primary, which is what motivated this switch.
+    auto center_for = [&](int phys) -> Vec2d {
+        auto it = m_imex_head_zone_centers.find(phys);
+        return (it == m_imex_head_zone_centers.end()) ? Vec2d::Zero() : it->second;
+    };
+    const Vec2d primary_off = center_for(primary_phys);
+
+    // An aggregated gantry's zone is a full-X row strip, so it has no column of its own to
+    // align to. Putting BOTH the primary and target X frames on the bed centerline makes
+    // gantry_offset.x zero, which is what we want: a cross-gantry tool tracks primary's X
+    // (it reflects in Y, not X — see imex_mirror_axis_for) and only translates along Y.
+    // NB: the X frame is NOT a reflection plane. Do not "simplify" the bed_x_center
+    // substitution away on the grounds that the mirror no longer reflects in X — dropping it
+    // reintroduces a nonzero gantry_offset.x and shoves aggregated ghosts a column off their
+    // strip.
+    auto bed_ext = get_extents(m_shape);
+    const double bed_x_center = 0.5 * (bed_ext.min(0) + bed_ext.max(0));
+    auto resolve_centers = [&](int phys) -> std::pair<Vec2d, Vec2d> {
+        const Vec2d target_off = center_for(phys);
+        if (!is_aggregated(phys)) {
+            // Per-tool: target stays at its column-aligned zone center.
+            return {primary_off, target_off - primary_off};
+        }
+        const Vec2d aggregated_primary{bed_x_center, primary_off.y()};
+        const Vec2d aggregated_target {bed_x_center, target_off.y()};
+        return {aggregated_primary, aggregated_target - aggregated_primary};
+    };
+
+    constexpr float GHOST_ALPHA = 0.55f;
+
+    // Mesh is object-local and identical across all instances and heads of a given object.
+    // Build the merged TriangleMesh once per obj_idx and reuse across the inner head loop.
+    // (Per-ghost GLModel::init_from still runs once each, since GLVolume owns its GLModel by value;
+    // sharing a GLModel across GLVolumes would require API changes outside this task's scope.)
+    std::map<int, TriangleMesh> mesh_by_obj;
+    auto get_combined_mesh = [&](int obj_idx, const ModelObject* mo) -> const TriangleMesh& {
+        auto it = mesh_by_obj.find(obj_idx);
+        if (it != mesh_by_obj.end()) return it->second;
+        TriangleMesh combined;
+        for (const ModelVolume* mv : mo->volumes) {
+            if (!mv->is_model_part()) continue;
+            TriangleMesh tm = mv->mesh();
+            tm.transform(mv->get_matrix());
+            combined.merge(tm);
+        }
+        return mesh_by_obj.emplace(obj_idx, std::move(combined)).first->second;
+    };
+
+    for (const auto& oi : obj_to_instance_set) {
+        const int obj_idx  = oi.first;
+        const int inst_idx = oi.second;
+        if (obj_idx < 0 || obj_idx >= (int)m_model->objects.size()) continue;
+        ModelObject* mo = m_model->objects[obj_idx];
+        if (!mo || inst_idx < 0 || inst_idx >= (int)mo->instances.size()) continue;
+        ModelInstance* mi = mo->instances[inst_idx];
+
+        const Transform3d inst_world = mi->get_matrix();
+        const TriangleMesh& combined = get_combined_mesh(obj_idx, mo);
+
+        for (const auto& [phys, role] : heads) {
+            if (phys == primary_phys) continue;
+            if (phys >= IMEX_GHOST_MAX_HEADS) continue;
+            if (role == ImexRole::Span) continue;  // within-gantry partner; primary's zone covers it
+            if (skip_for_aggregation(phys)) continue;  // non-rep on an aggregated gantry
+
+            const auto [pri_center, gantry] = resolve_centers(phys);
+            // A mirror on the primary's own gantry sits beside it in X, so it reflects across
+            // the vertical boundary between their zones. A mirror on another gantry sits in
+            // front of / behind it, so it reflects across the horizontal boundary between the
+            // row strips — the Y axis. Copy translates by `gantry`; aggregated tools resolve
+            // gantry.x to 0, so a cross-gantry mirror tracks primary's X and reflects only Y.
+            const Transform3d head_xf = imex_head_transform(
+                primary_phys, phys, role, gantry, pri_center, mirror_axis_for(phys));
+            const Transform3d ghost_xf = head_xf * inst_world;
+
+            ColorRGBA color = get_imex_head_filament_color(phys);
+            color.a(GHOST_ALPHA);
+
+            auto ghost = std::make_unique<GLVolume>(color);
+            ghost->set_instance_transformation(ghost_xf);
+            ghost->force_transparent    = 1;
+            ghost->force_native_color   = 1;
+            ghost->disabled             = 1;  // skip selection path
+            // is_active defaults to true in GLVolume's ctor — leave it alone.
+            ghost->zoom_to_volumes      = 0;
+            // Ghosts live in secondary zones that are by definition outside the primary
+            // printable area; suppress the red "outside bed" overlay for them.
+            ghost->shader_outside_printer_detection_enabled = 0;
+            ghost->picking              = 1;
+            // object_id = sentinel-encoded physical head; volume_id = source obj_idx (for live-drag);
+            // instance_id = source inst_idx.
+            ghost->composite_id = GLVolume::CompositeID(
+                imex_ghost_composite_id_for_head(phys), obj_idx, inst_idx);
+            ghost->model.init_from(combined);
+            m_imex_ghost_volumes.push_back(std::move(ghost));
+        }
+    }
+}
+
+void PartPlate::update_imex_ghost_transforms(
+    const std::function<std::optional<Transform3d>(int, int)>& primary_live_xf)
+{
+    if (m_imex_ghost_volumes.empty() || !m_plater || !m_model) return;
+
+    std::string active_tools_str;
+    int primary_phys = -1;
+    if (!resolve_active_mode_tools(active_tools_str, primary_phys)) return;
+
+    // Reuse zone-center-derived offsets (same source calc_imex_ghosts uses), so
+    // update and rebuild paths always agree on where each ghost belongs.
+    ensure_imex_zones();
+    auto center_for = [&](int phys) -> Vec2d {
+        auto it = m_imex_head_zone_centers.find(phys);
+        return (it == m_imex_head_zone_centers.end()) ? Vec2d::Zero() : it->second;
+    };
+    const Vec2d primary_off = center_for(primary_phys);
+
+    // Same aggregation-aware center resolution as calc_imex_ghosts uses, so a live drag
+    // moves the ghost exactly as a rebuild would place it. See the note there: for an
+    // aggregated gantry both X frames sit on the bed centerline, which zeroes gantry_offset.x
+    // so the cross-gantry mirror tracks primary's X and reflects in Y.
+    int tpg = 1;
+    if (auto* tpg_opt = wxGetApp().preset_bundle->printers.get_edited_preset()
+                            .config.option<ConfigOptionInt>("imex_tools_per_gantry"))
+        tpg = std::max(1, tpg_opt->value);
+    const ImexGantryGrouping grouping =
+        group_imex_active_tools_by_gantry(active_tools_str, tpg);
+    auto is_aggregated = [&](int phys) -> bool {
+        const int g = phys / tpg;
+        for (const auto& grp : grouping.groups)
+            if (grp.gantry_index == g) return grp.aggregate;
+        return false;
+    };
+    auto bed_ext = get_extents(m_shape);
+    const double bed_x_center = 0.5 * (bed_ext.min(0) + bed_ext.max(0));
+    auto resolve_centers = [&](int phys) -> std::pair<Vec2d, Vec2d> {
+        const Vec2d target_off = center_for(phys);
+        if (!is_aggregated(phys))
+            return {primary_off, target_off - primary_off};
+        const Vec2d ap{bed_x_center, primary_off.y()};
+        const Vec2d at{bed_x_center, target_off.y()};
+        return {ap, at - ap};
+    };
+    auto mirror_axis_for = [&](int phys) {
+        return imex_mirror_axis_for(primary_phys, phys, tpg);
+    };
+
+    // Build a phys → role map once so the per-ghost loop is a lookup, not a reparse.
+    std::map<int, ImexRole> role_by_phys;
+    for (const auto& [phys, role] : parse_imex_active_tools(active_tools_str))
+        role_by_phys[phys] = role;
+    auto role_for = [&](int phys) -> ImexRole {
+        auto it = role_by_phys.find(phys);
+        return (it == role_by_phys.end()) ? ImexRole::Copy : it->second;
+    };
+
+    for (auto& ghost : m_imex_ghost_volumes) {
+        const int head = imex_ghost_head_from_composite_id(ghost->composite_id.object_id);
+        const int inst_idx = ghost->composite_id.instance_id;
+        const int obj_idx  = ghost->composite_id.volume_id;  // stashed by calc_imex_ghosts
+        if (obj_idx < 0 || obj_idx >= (int)m_model->objects.size()) continue;
+        const ModelObject* mo = m_model->objects[obj_idx];
+        if (!mo || inst_idx < 0 || inst_idx >= (int)mo->instances.size()) continue;
+
+        // Live-drag path: GLVolume carries the in-progress gizmo transform, while
+        // ModelInstance::get_matrix() only reflects the last committed state. Use
+        // the live lookup when the caller provides it so ghosts track drags frame
+        // by frame instead of snapping on mouse-up.
+        Transform3d primary_xf;
+        if (primary_live_xf) {
+            if (auto live = primary_live_xf(obj_idx, inst_idx))
+                primary_xf = *live;
+            else
+                primary_xf = mo->instances[inst_idx]->get_matrix();
+        } else {
+            primary_xf = mo->instances[inst_idx]->get_matrix();
+        }
+
+        const ImexRole role = role_for(head);
+        const auto [pri_center, gantry] = resolve_centers(head);
+        // Mirror axis follows the gantry row — see calc_imex_ghosts(). A cross-gantry mirror
+        // reflects in Y and tracks primary's X, so drag no longer pushes it off-bed and the
+        // old bake-the-flip-into-the-mesh workaround is unnecessary.
+        const Transform3d head_xf = imex_head_transform(
+            primary_phys, head, role, gantry, pri_center, mirror_axis_for(head));
+        const Transform3d ghost_xf = head_xf * primary_xf;
+        ghost->set_instance_transformation(ghost_xf);
+    }
+}
+
+bool PartPlate::has_imex_placement_violations()
+{
+    ensure_imex_zones();
+    if (m_imex_secondary_zone_boxes.empty() && m_imex_collision_zones.empty())
+        return false;
+    for (const auto& pr : obj_to_instance_set) {
+        int obj_id = pr.first;
+        int instance_id = pr.second;
+        if (!valid_instance(obj_id, instance_id))
+            continue;
+        ModelInstance* instance = m_model->objects[obj_id]->instances[instance_id];
+        Polygon hull = instance->convex_hull_2d();
+        if (hull.points.empty())
+            continue;
+        for (const auto& box : m_imex_secondary_zone_boxes) {
+            if (!intersection({box.polygon(true)}, {hull}).empty())
+                return true;
+        }
+        for (const auto& strip : m_imex_collision_zones) {
+            if (!intersection({strip.polygon(true)}, {hull}).empty())
+                return true;
+        }
+    }
+    return false;
+}
+
+bool PartPlate::has_imex_multimaterial_conflict() const
+{
+    // Mirror the logic Print::validate uses so the plater badge fires exactly when
+    // slicing would be blocked — no false positives where the badge warns but the
+    // slice goes through anyway. Delegates to imex_multicolor_block_reason() so
+    // both paths share one source of truth.
+    auto* pb = wxGetApp().preset_bundle;
+    if (!pb) return false;
+    const DynamicPrintConfig& printer_cfg = pb->printers.get_edited_preset().config;
+    auto* is_imex_opt = printer_cfg.option<ConfigOptionBool>("is_imex");
+    if (!is_imex_opt || !is_imex_opt->value) return false;
+
+    const std::string mode = get_imex_mode();
+    if (mode == kImexPrimaryMode) return false;
+
+    // Resolve the active mode's tools string from the printer config.
+    auto* names_opt = printer_cfg.option<ConfigOptionStrings>("imex_mode_names");
+    auto* tools_opt = printer_cfg.option<ConfigOptionStrings>("imex_mode_active_tools");
+    auto* tpg_opt   = printer_cfg.option<ConfigOptionInt>("imex_tools_per_gantry");
+    auto* pem_opt   = printer_cfg.option<ConfigOptionInts>("physical_extruder_map");
+    if (!names_opt || !tools_opt || !tpg_opt || !pem_opt) return false;
+
+    std::string active_tools_str;
+    for (size_t i = 0; i < names_opt->values.size(); ++i) {
+        if (names_opt->values[i] == mode && i < tools_opt->values.size()) {
+            active_tools_str = tools_opt->values[i];
+            break;
+        }
+    }
+
+    // Convert PartPlate's 1-based extruder list to the 0-based form the helper expects.
+    const std::vector<int> used_1b = get_extruders(true);
+    std::vector<int> used_0b;
+    used_0b.reserve(used_1b.size());
+    for (int e : used_1b) if (e > 0) used_0b.push_back(e - 1);
+
+    return !imex_multicolor_block_reason(mode, active_tools_str, tpg_opt->value, used_0b, *pem_opt).empty();
+}
+
+void PartPlate::render_imex_zones(bool force_default_color)
+{
+    if (force_default_color)
+        return;
+
+    ensure_imex_zones();
+    ensure_imex_ghosts();
+
+    // Read visualization theme from printer config.
+    struct IMEXTheme {
+        ColorRGBA copy;     // secondary copy zone fill
+        ColorRGBA mirror;   // secondary mirror zone fill
+        ColorRGBA danger;   // blocking collision strip
+        ColorRGBA margin;   // advisory safety margin
+    };
+
+    // Standard (Okabe-Ito orange + sky blue)
+    static const IMEXTheme k_standard = {
+        { 0.337f, 0.706f, 0.914f, 0.45f },   // copy   — sky blue  #56B4E9
+        { 0.902f, 0.624f, 0.000f, 0.45f },   // mirror — orange    #E69F00
+        { 0.850f, 0.100f, 0.100f, 0.55f },   // danger — red
+        { 0.300f, 0.900f, 0.200f, 0.40f },   // margin — lime green
+    };
+    // Deuteranopia / Protanopia: avoids red-green confusion.
+    // Danger strip uses strong blue-violet (red invisible to protanopes).
+    static const IMEXTheme k_deuteranopia = {
+        { 0.000f, 0.447f, 0.698f, 0.50f },   // copy   — blue       #0072B2
+        { 0.941f, 0.894f, 0.259f, 0.50f },   // mirror — yellow     #F0E442
+        { 0.200f, 0.100f, 0.800f, 0.65f },   // danger — blue-violet (red not visible)
+        { 0.800f, 0.475f, 0.655f, 0.45f },   // margin — reddish purple #CC79A7
+    };
+    // Tritanopia: avoids blue-yellow confusion.
+    // Copy uses vermilion, mirror uses reddish-purple, margin uses teal.
+    static const IMEXTheme k_tritanopia = {
+        { 0.835f, 0.369f, 0.000f, 0.50f },   // copy   — vermilion  #D55E00
+        { 0.800f, 0.475f, 0.655f, 0.50f },   // mirror — reddish purple #CC79A7
+        { 0.850f, 0.100f, 0.100f, 0.55f },   // danger — red (visible to tritanopes)
+        { 0.000f, 0.700f, 0.600f, 0.45f },   // margin — teal
+    };
+    // High contrast: saturated, higher alpha for low-vision users.
+    static const IMEXTheme k_high_contrast = {
+        { 0.000f, 0.600f, 1.000f, 0.65f },   // copy   — vivid blue
+        { 1.000f, 0.600f, 0.000f, 0.65f },   // mirror — vivid orange
+        { 1.000f, 0.000f, 0.000f, 0.75f },   // danger — full red
+        { 0.000f, 1.000f, 0.200f, 0.60f },   // margin — bright green
+    };
+
+    const IMEXTheme* theme = &k_standard;
+    if (wxGetApp().preset_bundle) {
+        const DynamicPrintConfig& pcfg = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+        if (auto* t = pcfg.option<ConfigOptionEnum<ImexVizTheme>>("imex_viz_theme")) {
+            switch (t->value) {
+            case ImexVizTheme::Deuteranopia: theme = &k_deuteranopia;  break;
+            case ImexVizTheme::Tritanopia:   theme = &k_tritanopia;    break;
+            case ImexVizTheme::HighContrast: theme = &k_high_contrast; break;
+            default: break; // Standard
+            }
+        }
+    }
+
+    // Both fills and border lines use the flat shader already active from render().
+    glsafe(::glDepthMask(GL_FALSE));
+
+    if (!m_imex_copy_zones.empty())
+        for (GLModel& z : m_imex_copy_zones)
+            if (z.is_initialized()) { z.set_color(theme->copy); z.render(); }
+
+    if (!m_imex_mirror_zones.empty())
+        for (GLModel& z : m_imex_mirror_zones)
+            if (z.is_initialized()) { z.set_color(theme->mirror); z.render(); }
+
+    glsafe(::glDepthMask(GL_TRUE));
+
+
+    if (!m_imex_collision_overlay.empty()) {
+        glsafe(::glDepthMask(GL_FALSE));
+        for (GLModel& s : m_imex_collision_overlay)
+            if (s.is_initialized()) { s.set_color(theme->danger); s.render(); }
+        glsafe(::glDepthMask(GL_TRUE));
+    }
+
+    if (!m_imex_margin_overlay.empty()) {
+        glsafe(::glDepthMask(GL_FALSE));
+        for (GLModel& b : m_imex_margin_overlay)
+            if (b.is_initialized()) { b.set_color(theme->margin); b.render(); }
+        glsafe(::glDepthMask(GL_TRUE));
+    }
 }
 
 void PartPlate::calc_triangles_from_polygon(const ExPolygon &poly, GLModel &render_model){
@@ -698,6 +1730,37 @@ void PartPlate::calc_vertex_for_icons(int index, PickingModel &model)
 		BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << "Unable to generate geometry buffers for icons\n";
 
 	init_raycaster_from_model(model);
+}
+
+// Positions the IMEX multi-material warning badge as a small overlay at the bottom-right
+// corner of the IMEX mode icon.  The icon slot index matches the one used in calc_vertex_for_icons.
+void PartPlate::calc_vertex_for_imex_warn_badge(int imex_icon_index, GLModel &model)
+{
+    model.reset();
+
+    auto  bed_ext  = get_extents(m_shape);
+    Vec2d p        = bed_ext[2];
+    auto  factor   = bed_ext.size()(1) / 200.0;
+    float size     = PARTPLATE_ICON_SIZE     * factor;
+    float gap_left = PARTPLATE_ICON_GAP_LEFT * factor;
+    float gap_y    = PARTPLATE_ICON_GAP_Y    * factor;
+    float gap_top  = PARTPLATE_ICON_GAP_TOP  * factor;
+
+    // Centre of the IMEX mode icon (top-left corner = p after offset)
+    p += Vec2d(gap_left, -1 * (imex_icon_index * (size + gap_y) + gap_top));
+
+    // Badge is half the icon size, anchored to the bottom-right corner of the icon slot
+    float badge = size * 0.55f;
+    Vec2d bp(p(0) + size - badge, p(1) - size);
+
+    ExPolygon poly;
+    poly.contour.append({ scale_(bp(0))        , scale_(bp(1))        });
+    poly.contour.append({ scale_(bp(0) + badge), scale_(bp(1))        });
+    poly.contour.append({ scale_(bp(0) + badge), scale_(bp(1) + badge)});
+    poly.contour.append({ scale_(bp(0))        , scale_(bp(1) + badge)});
+
+    if (!init_model_from_poly(model, poly, GROUND_Z + 0.01f))
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << "Unable to generate geometry for IMEX warn badge\n";
 }
 
 /*
@@ -1202,6 +2265,27 @@ void PartPlate::render_icons(bool bottom, bool only_name, int hover_id)
             } else
                 render_icon_texture(m_move_front_icon.model, m_partplate_list->m_move_front_texture);
 
+            // IDEX/IQEX mode icon — only when is_imex is active
+            {
+                PresetBundle* pb = wxGetApp().preset_bundle;
+                auto* is_imex_opt = pb ? pb->printers.get_edited_preset().config.option<ConfigOptionBool>("is_imex") : nullptr;
+                if (is_imex_opt && is_imex_opt->value) {
+                    if (hover_id == (int)PLATE_IMEX_MODE_ID) {
+                        render_icon_texture(m_imex_mode_icon.model, m_partplate_list->m_imex_mode_hovered_texture);
+                        std::string cur = get_imex_mode();
+                        if (cur == kImexPrimaryMode) cur = _u8L("Primary");
+                        show_tooltip(_u8L("IDEX/IQEX mode: ") + cur + _u8L(" (left-click to cycle, right-click for menu)"));
+                    } else {
+                        render_icon_texture(m_imex_mode_icon.model, m_partplate_list->m_imex_mode_texture);
+                    }
+                    // Warning badge: IMEX parallel mode active alongside multi-material objects
+                    if (has_imex_multimaterial_conflict()) {
+                        render_icon_texture(m_imex_warn_icon, m_partplate_list->m_imex_warn_texture);
+                        if (hover_id == (int)PLATE_IMEX_MODE_ID)
+                            show_tooltip(_u8L("Warning: this plate uses a parallel IMEX mode with multi-material objects. Proceed with caution — verify your G-code handles this combination correctly."));
+                    }
+                }
+            }
 
 			if (m_partplate_list->render_plate_settings) {
 				bool has_plate_settings = get_bed_type() != BedType::btDefault || get_print_seq() != PrintSequence::ByDefault || !get_first_layer_print_sequence().empty() || !get_other_layers_print_sequence().empty() || has_spiral_mode_config();
@@ -1517,6 +2601,13 @@ void PartPlate::register_raycasters_for_picking(GLCanvas3D &canvas)
     bool dual_bbl = (preset && preset->is_bbl_vendor() && preset->get_printer_extruder_count() == 2);
     if (dual_bbl)
         register_model_for_picking(canvas, m_plate_filament_map_icon, picking_id_component(PLATE_FILAMENT_MAP_ID));
+
+    // Register IDEX/IQEX mode icon only when IDEX/IQEX is active and geometry is initialized.
+    if (preset) {
+        auto* is_imex_opt = preset->printers.get_edited_preset().config.option<ConfigOptionBool>("is_imex");
+        if (is_imex_opt && is_imex_opt->value && m_imex_mode_icon.mesh_raycaster)
+            register_model_for_picking(canvas, m_imex_mode_icon, picking_id_component(PLATE_IMEX_MODE_ID));
+    }
 }
 
 int PartPlate::picking_id_component(int idx) const
@@ -2649,6 +3740,9 @@ bool PartPlate::contain_instance_totally(int obj_id, int instance_id) const
 //check whether instance is outside the plate or not
 bool PartPlate::check_outside(int obj_id, int instance_id, BoundingBoxf3* bounding_box)
 {
+	// Ensure IDEX/IQEX zone geometry is current before any placement check.
+	ensure_imex_zones();
+
 	bool outside = true;
 
 	ModelObject* object = m_model->objects[obj_id];
@@ -2691,6 +3785,32 @@ bool PartPlate::check_outside(int obj_id, int instance_id, BoundingBoxf3* boundi
 		else
 			outside = false;
 	}
+
+    // IDEX/IQEX placement check (prepare-mode bounding-box test).
+    // Block objects that overlap secondary (copy/mirror) zones or the carriage
+    // danger strip at the primary zone boundary.  Reuses the existing
+    // outside=true → instance_outside_set → update_states() → blocks slicing path.
+    if (!outside && (!m_imex_secondary_zone_boxes.empty() || !m_imex_collision_zones.empty())) {
+        Polygon obj_hull = instance->convex_hull_2d(); // scaled Clipper coords
+        // 1. Object must not touch any secondary zone.
+        for (const auto& box : m_imex_secondary_zone_boxes) {
+            Polygon p = box.polygon(true);
+            if (!intersection({ p }, { obj_hull }).empty()) {
+                outside = true;
+                break;
+            }
+        }
+        // 2. Object must not enter the carriage danger strip inside the primary zone.
+        if (!outside) {
+            for (const auto& strip : m_imex_collision_zones) {
+                Polygon strip_poly = strip.polygon(true);
+                if (!intersection({ strip_poly }, { obj_hull }).empty()) {
+                    outside = true;
+                    break;
+                }
+            }
+        }
+    }
 
 	return outside;
 }
@@ -3283,6 +4403,8 @@ bool PartPlate::set_shape(const Pointfs& shape, const Pointfs& exclude_areas, co
 
 			const BoundingBox& pp_bbox = poly.contour.bounding_box();
 			calc_gridlines(poly, pp_bbox);
+			m_imex_zones_mode_cache = "\x01"; // force rebuild on next render
+			calc_imex_zones();
 
 			calc_vertex_for_icons(0, m_del_icon);
 			calc_vertex_for_icons(1, m_orient_icon);
@@ -3295,6 +4417,14 @@ bool PartPlate::set_shape(const Pointfs& shape, const Pointfs& exclude_areas, co
 			dual_bbl = (preset->is_bbl_vendor() && preset->get_printer_extruder_count() == 2);
 			calc_vertex_for_icons(dual_bbl ? 5 : 6, m_plate_filament_map_icon);
 			calc_vertex_for_icons(dual_bbl ? 6 : 5, m_move_front_icon);
+			{
+				auto* is_imex_opt = preset->printers.get_edited_preset().config.option<ConfigOptionBool>("is_imex");
+				if (is_imex_opt && is_imex_opt->value) {
+					int imex_slot = dual_bbl ? 7 : 6;
+					calc_vertex_for_icons(imex_slot, m_imex_mode_icon);
+					calc_vertex_for_imex_warn_badge(imex_slot, m_imex_warn_icon);
+				}
+			}
 
 			calc_vertex_for_number(0, false, m_plate_idx_icon);
 			// calc vertex for plate name
@@ -3387,6 +4517,7 @@ void PartPlate::render(const Transform3d& view_matrix, const Transform3d& projec
             render_background(force_background_color);
 
             render_exclude_area(force_background_color);
+            render_imex_zones(force_background_color);
             if(m_selected && wxGetApp().plater()->get_enable_wrapping_detection()){
                 if(!m_wrapping_detection_triangles.is_initialized()){
                     auto points = get_plate_wrapping_detection_area();
@@ -3477,12 +4608,48 @@ void PartPlate::update_states()
 void PartPlate::update_slice_result_valid_state(bool valid)
 {
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": plate %1% , update slice result from %2% to %3%") % m_plate_index %m_slice_result_valid %valid;
+    const bool changed = (m_slice_result_valid != valid);
     m_slice_result_valid = valid;
     if (valid)
         m_slice_percent = 100.0f;
     else {
         m_slice_percent = -1.0f;
     }
+    // This flips the plate's slice-ready / IMEX blocked-plate state without a geometry change,
+    // so the plate-selector thumbnail/warning badge must be repainted explicitly. Upstream
+    // replaced the old per-idle unconditional toolbar refresh with this dirty flag, so nothing
+    // else repaints the naughty-plate icon otherwise.
+    if (changed && m_plater)
+        m_plater->mark_plate_toolbar_image_dirty();
+}
+
+// IMEX firmware-managed zones: compute the plate-local primary-zone center and push it
+// to m_print as the slice-time XY shift. Vec2d::Zero() in every non-firmware-managed
+// path (flag off, primary/empty mode, empty zone box) → byte-identical gcode output for
+// unaffected printers. Defensive accessors tolerate option() returning nullptr in case
+// the preset bundle is reached during early Plater construction.
+// Called both from update_slice_context (plate switch path) and from
+// Plater::priv::update_background_process (every-slice path) so reslice with mode toggled
+// without plate change picks up the right shift.
+void PartPlate::refresh_imex_slice_offset()
+{
+	Vec2d imex_off = Vec2d::Zero();
+	if (auto* app = &wxGetApp(); app && app->preset_bundle && m_print) {
+		const DynamicPrintConfig& printer_cfg = app->preset_bundle->printers.get_edited_preset().config;
+		auto* fw_opt = printer_cfg.option<ConfigOptionBool>("imex_firmware_managed_zones");
+		if (fw_opt && fw_opt->value) {
+			std::string active_mode = get_imex_mode();
+			if (active_mode == kImexPrimaryMode) {
+				const DynamicPrintConfig& process_cfg = app->preset_bundle->prints.get_edited_preset().config;
+				if (auto* mo = process_cfg.option<ConfigOptionString>("imex_parallel_mode"))
+					if (!mo->value.empty()) active_mode = mo->value;
+			}
+			ensure_imex_zones();
+			imex_off = compute_imex_slice_offset(true, active_mode, m_imex_primary_zone_box);
+		}
+	}
+	if (m_print)
+		m_print->set_imex_slice_offset(imex_off);
 }
 
 //update current slice context into backgroud slicing process
@@ -3497,6 +4664,8 @@ void PartPlate::update_slice_context(BackgroundSlicingProcess & process)
 		}
 		wxQueueEvent(m_plater, event);
 	};
+
+	refresh_imex_slice_offset();
 
 	process.set_fff_print(m_print);
 	process.set_gcode_result(m_gcode_result);
@@ -4254,6 +5423,28 @@ void PartPlateList::generate_icon_textures()
 		}
 	}
 
+    // IMEX multi-material conflict warning badge
+    {
+        file_name = path + "obj_warning.svg";
+        if (!m_imex_warn_texture.load_from_svg_file(file_name, true, false, false, icon_size)) {
+            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(":load file %1% failed (IMEX warn badge)") % file_name;
+        }
+    }
+
+    // IDEX/IQEX mode icon textures (fall back gracefully if SVG not present yet)
+    {
+        file_name = path + (m_is_dark ? "plate_imex_mode_dark.svg" : "plate_imex_mode.svg");
+        if (!m_imex_mode_texture.load_from_svg_file(file_name, true, false, false, icon_size)) {
+            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(":load file %1% failed (IDEX/IQEX mode icon)") % file_name;
+        }
+    }
+    {
+        file_name = path + (m_is_dark ? "plate_imex_mode_hover_dark.svg" : "plate_imex_mode_hover.svg");
+        if (!m_imex_mode_hovered_texture.load_from_svg_file(file_name, true, false, false, icon_size)) {
+            BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(":load file %1% failed (IDEX/IQEX mode hover icon)") % file_name;
+        }
+    }
+
 	std::string text_str = "01";
     // ORCA also scale font size to prevent low res texture
     int size = wxGetApp().em_unit() * PARTPLATE_ICON_SIZE;
@@ -4297,6 +5488,9 @@ void PartPlateList::release_icon_textures()
     m_plate_set_filament_map_hovered_texture.reset();
 	m_plate_name_edit_texture.reset();
 	m_plate_name_edit_hovered_texture.reset();
+    m_imex_mode_texture.reset();
+    m_imex_mode_hovered_texture.reset();
+    m_imex_warn_texture.reset();
 	for (int i = 0;i < MAX_PLATE_COUNT; i++) {
 		m_idx_textures[i].reset();
 	}
@@ -4993,6 +6187,12 @@ int PartPlateList::get_plate_count() const
 	ret = m_plate_list.size();
 
 	return ret;
+}
+
+void PartPlateList::invalidate_all_imex_ghosts()
+{
+    for (PartPlate* p : m_plate_list)
+        if (p) p->invalidate_imex_ghosts();
 }
 
 //update the plate cols due to plate count change
@@ -6949,6 +8149,13 @@ void PartPlateList::load_cali_textures()
 		}
 	}
 	PartPlateList::is_load_cali_texture = true;
+}
+
+void PartPlateList::refresh_imex_icons()
+{
+    const std::lock_guard<std::mutex> local_lock(m_plates_mutex);
+    for (PartPlate* plate : m_plate_list)
+        plate->refresh_imex_icon();
 }
 
 void PartPlateList::on_extruder_count_changed(int extruder_count)

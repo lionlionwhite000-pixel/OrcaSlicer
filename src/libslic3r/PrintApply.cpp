@@ -1,4 +1,5 @@
 #include "ClipperUtils.hpp"
+#include "IMEXHelpers.hpp"
 #include "Model.hpp"
 #include "Print.hpp"
 
@@ -1226,6 +1227,25 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         for (int e_index = 0; e_index < variant_opt->values.size(); e_index++)
         {
             print_variant_index[e_index] = e_index;
+        }
+    }
+
+    // Derive physical_extruder_map (0-indexed) from printer_extruder_id (1-indexed) when the
+    // map hasn't been explicitly configured in the printer profile (size <= 1 = default).
+    // This gives all firmware code a consistent slot → physical-extruder translation,
+    // including AFC/MMU setups where multiple tool slots share one physical extruder.
+    {
+        auto* pem = new_full_config.option<ConfigOptionInts>("physical_extruder_map", true);
+        const auto* pei = new_full_config.option<ConfigOptionInts>("printer_extruder_id");
+        if (pem) {
+            pem->values = effective_physical_extruder_map(pem, pei).values;
+            // m_ori_full_print_config was snapshotted above, before this derivation, and the
+            // selector write-back path rebuilds m_full_print_config from that snapshot. Without
+            // mirroring the derived map into it, m_full_print_config keeps the unexpanded default
+            // while every later apply re-derives the expanded one, so an unchanged config diffs
+            // on physical_extruder_map forever and invalidates all steps on every re-apply.
+            if (auto* ori_pem = m_ori_full_print_config.option<ConfigOptionInts>("physical_extruder_map", true))
+                ori_pem->values = pem->values;
         }
     }
 
