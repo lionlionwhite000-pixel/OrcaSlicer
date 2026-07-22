@@ -364,7 +364,7 @@ struct NetworkLibraryVersion {
 // a dedicated shim for the legacy build. Older 02.0x series expect different layouts
 // and must not be loaded - see is_supported_network_version().
 static const NetworkLibraryVersion AVAILABLE_NETWORK_VERSIONS[] = {
-    {"02.08.01", "02.08.01", nullptr, true, nullptr},
+    {"02.08.01.53", "02.08.01.53", nullptr, true, nullptr},
     {BAMBU_NETWORK_AGENT_VERSION_LEGACY, BAMBU_NETWORK_AGENT_VERSION_LEGACY " (legacy)", nullptr, false, nullptr},
 };
 
