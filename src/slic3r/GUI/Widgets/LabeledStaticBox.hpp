@@ -42,12 +42,11 @@ public:
 
     void SetBorderColor(StateColor const &color);
 
-    void SetFont(wxFont set_font);
-
     bool Enable(bool enable) override;
 
 private:
-    void PickDC(wxDC& dc);
+    void calc_label_size(int& w, int& h) const;
+    void update_label_size();
 
 protected:
     StateHandler state_handler;
@@ -56,11 +55,9 @@ protected:
     StateColor   background_color;
     int          m_border_width;
     int          m_radius;
-    wxFont       m_font;
     wxString     m_label;
     int          m_label_height;
     int          m_label_width;
-    float        m_scale;
     wxPoint      m_pos;
 
     virtual void DrawBorderAndLabel(wxDC& dc);
