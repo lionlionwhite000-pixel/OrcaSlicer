@@ -4193,6 +4193,8 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
         printf((format_mouse_event_debug_message(evt) + " - Consumed by ImGUI\n").c_str());
 #endif /* SLIC3R_DEBUG_MOUSE_EVENTS */
         m_dirty = true;
+        if (m_canvas_type == ECanvasType::CanvasPreview)
+            return;
         // do not return if dragging or tooltip not empty to allow for tooltip update
         // also, do not return if the mouse is moving and also is inside MM gizmo to allow update seed fill selection
         if (!m_mouse.dragging && m_tooltip.is_empty() && (m_gizmos.get_current_type() != GLGizmosManager::MmSegmentation || !evt.Moving()))
@@ -4766,7 +4768,55 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
         if (m_selection.is_empty())
             m_gizmos.reset_all_states();
 
-        m_dirty = true;
+        GLGizmoBase* current_gizmo = m_gizmos.get_current();
+        const bool had_hover_feedback = !m_hover_volume_idxs.empty() || !m_hover_plate_idxs.empty() || (current_gizmo != nullptr && current_gizmo->get_hover_id() != -1);
+        bool may_have_hover_feedback = had_hover_feedback;
+
+        if (!may_have_hover_feedback && m_picking_enabled && !m_mouse.dragging && !m_gizmos.is_dragging()) {
+            const ClippingPlane clipping_plane =
+                ((!current_gizmo || current_gizmo->apply_clipping_plane()) ? m_gizmos.get_clipping_plane() : ClippingPlane::ClipsNothing())
+                    .inverted_normal();
+            const SceneRaycaster::HitResult hit = m_scene_raycaster.hit(m_mouse.position, wxGetApp().plater()->get_camera(), &clipping_plane);
+            may_have_hover_feedback = hit.is_valid();
+        }
+
+        bool ui_hotspot_hover = false;
+        const Size canvas_size = get_canvas_size();
+
+        // 3D navigator (view cube) at bottom-left.
+        if (m_canvas_toolbar_pos[0] > 0.0f) {
+            const float navigator_size = m_canvas_toolbar_pos[0];
+            ui_hotspot_hover = (pos(0) >= 0 && pos(0) < navigator_size &&
+                                pos(1) >= canvas_size.get_height() - navigator_size && pos(1) < canvas_size.get_height());
+        }
+
+        // Canvas toolbar buttons + popup trigger area.
+        if (!ui_hotspot_hover) {
+            float sc = get_scale();
+#ifdef WIN32
+            const int dpi = get_dpi_for_window(wxGetApp().GetTopWindow());
+            sc *= (float)dpi / (float)DPI_DEFAULT;
+#endif // WIN32
+            const float btn_size = 36.f * sc;
+            const float spacing = 6.f * sc;
+            const float margin_x = m_canvas_toolbar_pos[0] > 0 ? 0.f : (10.f * sc);
+            const float margin_y = 10.f * sc;
+            const float toolbar_x = m_canvas_toolbar_pos[0] + margin_x;
+            const float toolbar_y_bottom = canvas_size.get_height() - margin_y;
+            const bool zoom_btn = wxGetApp().show_canvas_zoom_button();
+            const float toolbar_y_top = toolbar_y_bottom - (zoom_btn ? (2.f * btn_size + spacing) : btn_size);
+            ui_hotspot_hover = (pos(0) >= toolbar_x && pos(0) < toolbar_x + btn_size &&
+                                pos(1) >= toolbar_y_top && pos(1) < toolbar_y_bottom);
+        }
+
+        if (!ui_hotspot_hover && m_canvas_type == ECanvasType::CanvasPreview) {
+            // G-code feature visibility controls live near the right side legend.
+            const float legend_hotspot_width = 420.f * get_scale();
+            ui_hotspot_hover = pos(0) >= canvas_size.get_width() - legend_hotspot_width;
+        }
+
+        if (may_have_hover_feedback || ui_hotspot_hover || !m_tooltip.is_empty())
+            m_dirty = true;
     }
     else
         evt.Skip();
