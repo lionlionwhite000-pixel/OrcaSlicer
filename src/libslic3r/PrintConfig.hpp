@@ -509,6 +509,11 @@ enum FilamentMapMode {
 inline bool is_auto_filament_map_mode(FilamentMapMode mode) {
     return mode < fmmManual;
 }
+  
+enum class WaveOverhangPattern : int {
+    Monotonic,
+    ZigZag,
+};
 
 // Dual-extruder purge control. Default reproduces the current
 // per-extruder flush_multiplier + filament_prime_volume behaviour, so absent/default is inert.
@@ -669,6 +674,7 @@ CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(WipeTowerWallType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(PerimeterGeneratorType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(ToolChangeOrderingType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(PowerLossRecoveryMode)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(WaveOverhangPattern)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(SurfaceFillOrder)
 
 #undef CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS
@@ -1415,6 +1421,12 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionBool, zaa_dont_alternate_fill_direction))
     ((ConfigOptionFloat, zaa_min_z))
     ((ConfigOptionFloat, zaa_minimize_perimeter_height))
+
+    // Orca: Wave Overhangs
+    ((ConfigOptionBool, wo_enabled))
+    ((ConfigOptionPercent, wo_density))
+    ((ConfigOptionEnum<WaveOverhangPattern>, wo_pattern))
+    ((ConfigOptionFloat, wo_bridge_speed))
     )
 
 PRINT_CONFIG_CLASS_DEFINE(

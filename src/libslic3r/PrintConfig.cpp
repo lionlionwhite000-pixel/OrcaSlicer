@@ -630,6 +630,13 @@ static const t_config_enum_values s_keys_map_FilamentMapMode = {
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(FilamentMapMode)
 
+// WaveOverhangs
+static t_config_enum_values s_keys_map_WaveOverhangPattern {
+    { "monotonic", int(WaveOverhangPattern::Monotonic) },
+    { "zigzag", int(WaveOverhangPattern::ZigZag) }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(WaveOverhangPattern)
+
 // PrimeVolumeMode. Serialized string keys must stay stable; they round-trip through .3mf.
 static const t_config_enum_values s_keys_map_PrimeVolumeMode = {
     { "Default", pvmDefault },
@@ -1831,6 +1838,15 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->nullable = true;
     def->set_default_value(new ConfigOptionFloatsOrPercentsNullable{FloatOrPercent(150, true)});
+    
+    def = this->add("wo_bridge_speed", coFloat);
+    def->label = L("Wave speed");
+    def->category = L("Speed");
+    def->tooltip = L("Speed of wave overhangs/bridges. If the value is expressed as a percentage, it will be calculated based on the bridge_speed. Default value is 2 mm/s.");
+    def->sidetext = L("mm/s");
+    def->min = 0.1;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloat(2.));
 
     def = this->add("brim_width", coFloat);
     def->label = L("Brim width");
@@ -5419,9 +5435,39 @@ void PrintConfigDef::init_fff_params()
     def = this->add("detect_overhang_wall", coBool);
     def->label = L("Detect overhang walls");
     def->category = L("Quality");
-    def->tooltip = L("This detects the overhang percentage relative to line width and uses a different speed to print. For 100%% overhang, bridging speed is used.");
+    def->tooltip = L("This detects the overhang percentage relative to line width and uses a different speed to print. For 100% overhang, bridging speed is used.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(true));
+
+    def = this->add("wo_enabled", coBool);
+    def->label = L("Wave overhangs enabled");
+    def->category = L("Quality");
+    def->tooltip = L("Enable wave overhangs");
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("wo_density", coPercent);
+    def->label = L("Wave density");
+    def->category = L("Quality");
+    def->tooltip = L("A higher value will decrease the distance between waves. Calculated as a function of nozzle diameter");
+    def->sidetext = L("%");
+    def->min = 100;
+    def->max = 200;
+    def->max_literal = 10;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionPercent(120));
+
+    def = this->add("wo_pattern", coEnum);
+    def->label = L("Wave pattern");
+    def->category = L("Quality");
+    def->tooltip = L("The pattern to use when printing wave overhangs. Monotonic will start each wave from the end that has spent the most time cooling.");
+    def->enum_keys_map = &ConfigOptionEnum<WaveOverhangPattern>::get_enum_values();
+    def->enum_values.push_back("monotonic");
+    def->enum_values.push_back("zigzag");
+    def->enum_labels.push_back(L("Monotonic"));
+    def->enum_labels.push_back(L("Zigzag"));
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionEnum<WaveOverhangPattern>(WaveOverhangPattern::ZigZag));
 
     def = this->add("outer_wall_filament_id", coInt);
     def->gui_type = ConfigOptionDef::GUIType::i_enum_open;

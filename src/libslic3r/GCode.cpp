@@ -7343,39 +7343,56 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
 
     // set speed
     if (speed == -1) {
-        if (path.role() == erPerimeter) {
-            speed = NOZZLE_CONFIG(inner_wall_speed);
-            if (sloped) {
-                speed = std::min(speed, m_config.scarf_joint_speed.get_abs_value(speed));
-            }
-        } else if (path.role() == erExternalPerimeter) {
-            speed = NOZZLE_CONFIG(outer_wall_speed);
-            if (sloped) {
-                speed = std::min(speed, m_config.scarf_joint_speed.get_abs_value(speed));
-            }
-        } 
-        else if(path.role() == erInternalBridgeInfill) {
-            speed = m_config.get_abs_value_at("internal_bridge_speed", get_nozzle_config_index(m_writer.filament()->id()));
-        } else if (path.role() == erOverhangPerimeter || path.role() == erSupportTransition || path.role() == erBridgeInfill) {
-            speed = NOZZLE_CONFIG(bridge_speed);
-        } else if (path.role() == erInternalInfill) {
-            speed = NOZZLE_CONFIG(sparse_infill_speed);
-        } else if (path.role() == erSolidInfill) {
-            speed = NOZZLE_CONFIG(internal_solid_infill_speed);
-        } else if (path.role() == erTopSolidInfill) {
-            speed = NOZZLE_CONFIG(top_surface_speed);
-        } else if (path.role() == erIroning) {
-            speed = m_config.get_abs_value("ironing_speed");
-        } else if (path.role() == erBottomSurface) {
-            speed = NOZZLE_CONFIG(initial_layer_infill_speed);
-        } else if (path.role() == erGapFill) {
-            speed = NOZZLE_CONFIG(gap_infill_speed);
-        } else if (path.role() == erSupportMaterial) {
-            speed = NOZZLE_CONFIG(support_speed);
-        } else if (path.role() == erSupportMaterialInterface) {
-            speed = NOZZLE_CONFIG(support_interface_speed);
-        } else {
-            throw Slic3r::InvalidArgument("Invalid speed");
+        switch (path.role()) {
+            case erPerimeter:
+                speed = NOZZLE_CONFIG(inner_wall_speed);
+                if (sloped) {
+                    speed = std::min(speed, m_config.scarf_joint_speed.get_abs_value(speed));
+                }
+                break;
+            case erExternalPerimeter:
+                speed = NOZZLE_CONFIG(outer_wall_speed);
+                if (sloped) {
+                    speed = std::min(speed, m_config.scarf_joint_speed.get_abs_value(speed));
+                }
+                break;
+            case erInternalBridgeInfill:
+                speed = m_config.get_abs_value_at("internal_bridge_speed", get_nozzle_config_index(m_writer.filament()->id()));
+                break;
+            case erWaveBridgeInfill:
+                speed = m_config.get_abs_value("wo_bridge_speed");
+                break;
+            case erOverhangPerimeter:
+            case erSupportTransition:
+            case erBridgeInfill:
+                speed = NOZZLE_CONFIG(bridge_speed);
+                break;
+            case erInternalInfill:
+                speed = NOZZLE_CONFIG(sparse_infill_speed);
+                break;
+            case erSolidInfill:
+                speed = NOZZLE_CONFIG(internal_solid_infill_speed);
+                break;
+            case erTopSolidInfill:
+                speed = NOZZLE_CONFIG(top_surface_speed);
+                break;
+            case erIroning:
+                speed = m_config.get_abs_value("ironing_speed");
+                break;
+            case erBottomSurface:
+                speed = NOZZLE_CONFIG(initial_layer_infill_speed);
+                break;
+            case erGapFill:
+                speed = NOZZLE_CONFIG(gap_infill_speed);
+                break;
+            case erSupportMaterial:
+                speed = NOZZLE_CONFIG(support_speed);
+                break;
+            case erSupportMaterialInterface:
+                speed = NOZZLE_CONFIG(support_interface_speed);
+                break;
+            default:
+                throw Slic3r::InvalidArgument("Invalid speed");
         }
     }
     //BBS: if not set the speed, then use the filament_max_volumetric_speed directly
@@ -7839,6 +7856,7 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
 
                     // ORCA: Add support for separate internal bridge fan speed control
                     append_role_based_fan_marker(erInternalBridgeInfill, "_INTERNAL_BRIDGE"sv, path.role() == erInternalBridgeInfill);
+                    append_role_based_fan_marker(erWaveBridgeInfill, "_INTERNAL_BRIDGE"sv, path.role() == erWaveBridgeInfill);
                 }
 
                 apply_role_based_fan_speed();
@@ -8519,8 +8537,8 @@ std::string GCode::retract(bool toolchange, bool is_last_retraction, LiftType li
     if (m_writer.filament() == nullptr)
         return gcode;
 
-    // wipe (if it's enabled for this extruder and we have a stored wipe path and no-zero wipe distance)
-    if (FILAMENT_CONFIG(wipe) && m_wipe.has_path() && scale_(FILAMENT_CONFIG(wipe_distance)) > SCALED_EPSILON) {
+    // wipe (if it's enabled for this extruder and we have a stored wipe path and no-zero wipe distance and not wave overhang)
+    if (FILAMENT_CONFIG(wipe) && m_wipe.has_path() && scale_(FILAMENT_CONFIG(wipe_distance)) > SCALED_EPSILON && role != erWaveBridgeInfill) {
         Wipe::RetractionValues wipeRetractions = m_wipe.calculateWipeRetractionLengths(*this, toolchange);
         gcode += toolchange ? m_writer.retract_for_toolchange(true, wipeRetractions.retraction_length_before_wipe) :
                               m_writer.retract(true, wipeRetractions.retraction_length_before_wipe);

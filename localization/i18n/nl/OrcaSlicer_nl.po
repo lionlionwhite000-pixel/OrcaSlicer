@@ -11608,7 +11608,7 @@ msgid "Group error in manual mode. Please check nozzle count or regroup."
 msgstr ""
 
 msgid "Internal Bridge"
-msgstr ""
+msgstr "Interne Brug"
 
 msgid "undefined error"
 msgstr "Onbekende fout"
