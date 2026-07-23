@@ -585,17 +585,30 @@ bool MoonrakerPrinterAgent::fetch_filament_info(std::string dev_id)
     // software that reports lane data to Moonraker like AFC and recent Happy
     // Hare as of Feb 15, 2026)
     if (fetch_moonraker_filament_data(trays, max_lane_index)) {
-        BOOST_LOG_TRIVIAL(info) << "MoonrakerPrinterAgent::fetch_filament_info: Detected Moonraker filament system with "
-                                << (max_lane_index + 1) << " lanes";
-        int ams_count = (max_lane_index + 4) / 4;
-        build_ams_payload(ams_count, max_lane_index, trays);
-        return true;
+        // Happy Hare creates the lane_data namespace as an unpopulated skeleton
+        // (every field null) until spool scanning fills it in; an all-empty
+        // result must not shadow the MMU query below, which carries the real
+        // gate contents.
+        bool any_filament = std::any_of(trays.begin(), trays.end(),
+                                        [](const AmsTrayData& tray) { return tray.has_filament; });
+        if (any_filament) {
+            BOOST_LOG_TRIVIAL(info) << "MoonrakerPrinterAgent::fetch_filament_info: Detected Moonraker filament system with "
+                                    << (max_lane_index + 1) << " lanes";
+            int ams_count = (max_lane_index + 4) / 4;
+            build_ams_payload(ams_count, max_lane_index, trays);
+            return true;
+        }
+        BOOST_LOG_TRIVIAL(info) << "MoonrakerPrinterAgent::fetch_filament_info: lane_data present but all lanes empty, trying Happy Hare MMU";
+        trays.clear();
+        max_lane_index = 0;
     }
 
     // Attempt Happy Hare first (more widely adopted, supports more filament changers)
     if (fetch_hh_filament_info(trays, max_lane_index)) {
-        BOOST_LOG_TRIVIAL(info) << "MoonrakerPrinterAgent::fetch_filament_info: Detected Happy Hare MMU with "
-                                << (max_lane_index + 1) << " gates";
+        // max_lane_index is the highest loaded gate, not the MMU's gate count —
+        // log what it actually is instead of calling it "gates".
+        BOOST_LOG_TRIVIAL(info) << "MoonrakerPrinterAgent::fetch_filament_info: Detected Happy Hare MMU: "
+                                << trays.size() << " loaded gate(s), highest gate index " << max_lane_index;
         int ams_count = (max_lane_index + 4) / 4;
         build_ams_payload(ams_count, max_lane_index, trays);
         return true;
